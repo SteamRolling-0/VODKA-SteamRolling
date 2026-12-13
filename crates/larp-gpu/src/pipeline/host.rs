@@ -1075,7 +1075,7 @@ impl HostPipeline {
                                 Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                     ShaderRegister: u32::from(slot),
                                     RegisterSpace: ROOT_CBV_SPACE,
-                                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                    Flags: system_srv_flags(slot),
                                 },
                             },
                             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
@@ -1086,8 +1086,7 @@ impl HostPipeline {
                         D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                     } else if kind == D3D12_ROOT_PARAMETER_TYPE_SRV {
                         if is_shared_sys_srv(slot) {
-                            // CPU-written asynchronously while GPU executes.
-                            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                            system_srv_flags(slot)
                         } else if larp_shader::emit::sites::is_rtas_slot(slot) || !any_stage_stores {
                             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                         } else {
@@ -1779,6 +1778,20 @@ fn root_flags(
     flags
 }
 
+/// Root SRV flags for per-heap metadata. Strides and shifts are immutable
+/// while an executing list reads them; the shared title-memory directory is
+/// updated concurrently and must remain volatile.
+fn system_srv_flags(slot: u8) -> D3D12_ROOT_DESCRIPTOR_FLAGS {
+    if matches!(
+        slot,
+        larp_shader::emit::SLOT_STRIDES | larp_shader::emit::SLOT_SHIFTS
+    ) {
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+    } else {
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+    }
+}
+
 #[derive(Hash, PartialEq, Eq)]
 enum RootParamKey {
     Constants { reg: u32, space: u32, count: u32, vis: i32 },
@@ -1969,6 +1982,27 @@ mod tests {
     }
 
     #[test]
+    fn system_root_srv_flags_only_mark_immutable_metadata_static() {
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        for slot in [
+            larp_shader::emit::SLOT_STRIDES,
+            larp_shader::emit::SLOT_SHIFTS,
+        ] {
+            assert_eq!(
+                super::system_srv_flags(slot),
+                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+            );
+        }
+        for slot in [larp_shader::emit::SLOT_MEMORY, 0, 3] {
+            assert_eq!(
+                super::system_srv_flags(slot),
+                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+            );
+        }
+    }
+
+    #[test]
     fn root_flags_deny_unused_stages() {
         let cs = root_flags(true, false, false, false, true);
         assert_eq!(
@@ -2033,7 +2067,7 @@ mod tests {
                     Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                         ShaderRegister: u32::from(larp_shader::emit::SLOT_SHIFTS),
                         RegisterSpace: ROOT_CBV_SPACE,
-                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        Flags: system_srv_flags(larp_shader::emit::SLOT_SHIFTS),
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
