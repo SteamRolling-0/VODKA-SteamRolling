@@ -1956,7 +1956,7 @@ fn changed_runs_into_matches_exact_bytewise_runs() {
     now[99] = 3;
     let mut actual = Vec::new();
     changed_runs_into(&now, &was, &mut actual);
-    assert_eq!(actual, [(0, 1), (30, 37), (99, 1)]);
+    assert_eq!(actual, vec![(0, 1), (30, 37), (99, 1)]);
 }
 
 /// Host copies alive (also those only a list, a descriptor pass or a
