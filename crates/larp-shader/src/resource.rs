@@ -200,7 +200,10 @@ fn note_table_uav_writes(
                 (param.slot, entry)
             }
             Source::Built { address, .. } => {
-                let Some(param) = layout.get(address.param) else { continue };
+                let Some(param) = layout.get(address.param) else {
+                    *complete = false;
+                    continue;
+                };
                 if param.root != RootType::Table {
                     continue;
                 }
@@ -2858,6 +2861,20 @@ mod table_uav_write_tests {
         let mut complete = true;
         note_table_uav_writes(&loaded(0), &layout, &scalar, &mut writes, &mut complete);
         assert!(complete);
+        assert!(writes.is_empty());
+    }
+
+    #[test]
+    fn unresolved_built_descriptor_disables_narrowing() {
+        let mut writes = Vec::new();
+        let mut complete = true;
+        let source = Source::Built {
+            address: Address { param: 1, offset: 0, dynamic: None },
+            bits: 0,
+            words: [0; 2],
+        };
+        note_table_uav_writes(&source, &[table(4)], &[], &mut writes, &mut complete);
+        assert!(!complete);
         assert!(writes.is_empty());
     }
 
