@@ -1027,13 +1027,17 @@ pub(crate) fn submitted_as(this: This) -> This {
     }
 }
 
+fn largest_first_for(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
 fn largest_first() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        matches!(
-            std::env::var("LARP_THIN_LARGEST_FIRST").ok().as_deref().map(str::trim),
-            Some("1" | "on" | "true")
-        )
+        largest_first_for(std::env::var("LARP_THIN_LARGEST_FIRST").ok().as_deref())
     })
 }
 
@@ -2035,6 +2039,18 @@ mod scheduler_tests {
         let r = Arc::new(Recording::new(0));
         r.required.store(required, Release);
         r
+    }
+
+    #[test]
+    fn largest_first_defaults_on_and_can_be_disabled() {
+        assert!(largest_first_for(None));
+        assert!(largest_first_for(Some("1")));
+        assert!(largest_first_for(Some("on")));
+        assert!(largest_first_for(Some("true")));
+        assert!(!largest_first_for(Some("0")));
+        assert!(!largest_first_for(Some("off")));
+        assert!(!largest_first_for(Some("false")));
+        assert!(!largest_first_for(Some("no")));
     }
 
     #[test]
