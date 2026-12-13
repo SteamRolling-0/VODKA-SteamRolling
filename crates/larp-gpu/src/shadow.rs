@@ -3486,7 +3486,7 @@ impl Shadow {
                 *group = Vec::new();
             }
             bytes
-    
+
         })
     }
     /// [`Shadow::copy_stale`] of the pieces of one asking (in order, apart,
