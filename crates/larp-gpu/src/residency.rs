@@ -1,8 +1,9 @@
 //! Asynchronous paging for committed, read-only textures.
 //! Adapted from iPixzl/larp, a0267cf.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
@@ -13,9 +14,23 @@ use windows::core::Interface;
 // Placed resources stay under their heap's existing residency policy.
 
 /// A pending texture and its position on the device's ordered paging timeline.
-struct Pending {
-    resource: ID3D12Resource,
+struct Pending<T = ID3D12Resource> {
+    resource: T,
     value: u64,
+    key: usize,
+}
+
+/// Retires the completed prefix of the ordered paging timeline. Enqueues are
+/// serialized, so fence values enter this queue strictly increasing.
+fn retire_completed<T>(
+    pending: &mut VecDeque<Pending<T>>,
+    completed: u64,
+    mut retire: impl FnMut(usize, u64, T),
+) {
+    while pending.front().is_some_and(|entry| entry.value <= completed) {
+        let entry = pending.pop_front().expect("front was just observed");
+        retire(entry.key, entry.value, entry.resource);
+    }
 }
 
 struct Paging {
@@ -24,18 +39,26 @@ struct Paging {
     /// earlier residency requests.
     fence: Option<ID3D12Fence>,
     next_value: u64,
-    pending: Vec<Pending>,
+    /// Pending entries in increasing fence-value order; only the front can
+    /// retire as the shared fence advances.
+    pending: VecDeque<Pending>,
+    /// O(1) resource-to-fence lookup for descriptor writers that must settle
+    /// a particular texture before rewriting a view.
+    by_resource: crate::host::FastMap<usize, u64>,
     /// Last paging value each command queue has been told to wait for.
     waited: Vec<(usize, u64)>,
 }
 
 // VODKA owns one device for the lifetime of the process.
 static DEVICE: OnceLock<Option<ID3D12Device3>> = OnceLock::new();
-static PAGING: Mutex<Paging> = Mutex::new(Paging {
-    fence: None,
-    next_value: 0,
-    pending: Vec::new(),
-    waited: Vec::new(),
+static PAGING: LazyLock<Mutex<Paging>> = LazyLock::new(|| {
+    Mutex::new(Paging {
+        fence: None,
+        next_value: 0,
+        pending: VecDeque::new(),
+        by_resource: crate::host::FastMap::default(),
+        waited: Vec::new(),
+    })
 });
 /// Serialize enqueue calls so their shared fence values and pending records
 /// follow the paging queue's guaranteed signal order.
@@ -123,7 +146,9 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
         return false;
     }
     let mut p = paging();
-    p.pending.push(Pending { resource: resource.clone(), value });
+    let key = resource.as_raw() as usize;
+    p.pending.push_back(Pending { resource: resource.clone(), value, key });
+    p.by_resource.insert(key, value);
     PENDING.store(p.pending.len() as u64, Ordering::Release);
     ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     true
@@ -133,14 +158,15 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
 fn prune(p: &mut Paging, fence: &ID3D12Fence, retired: &mut Vec<ID3D12Resource>) {
     // SAFETY: a plain query (`u64::MAX` once the device is removed).
     let completed = unsafe { fence.GetCompletedValue() };
-    let mut i = 0;
-    while i < p.pending.len() {
-        if completed >= p.pending[i].value {
-            retired.push(p.pending.swap_remove(i).resource);
-        } else {
-            i += 1;
+    let (pending, by_resource) = (&mut p.pending, &mut p.by_resource);
+    retire_completed(pending, completed, |key, value, resource| {
+        // Be defensive if the same resource is ever enqueued more than once:
+        // retiring an older request must not erase its newer lookup entry.
+        if by_resource.get(&key) == Some(&value) {
+            by_resource.remove(&key);
         }
-    }
+        retired.push(resource);
+    });
     PENDING.store(p.pending.len() as u64, Ordering::Release);
 }
 
@@ -155,8 +181,8 @@ pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12C
     unsafe { queue.ExecuteCommandLists(lists) };
 }
 
-fn next_queue_wait(last_waited: u64, pending: impl Iterator<Item = u64>) -> Option<u64> {
-    pending.max().filter(|&latest| latest > last_waited)
+fn next_queue_wait(last_waited: u64, latest_pending: Option<u64>) -> Option<u64> {
+    latest_pending.filter(|&latest| latest > last_waited)
 }
 
 fn gate(queue: &ID3D12CommandQueue) {
@@ -170,7 +196,8 @@ fn gate(queue: &ID3D12CommandQueue) {
     let Some(fence) = p.fence.clone() else { return };
     prune(&mut p, &fence, &mut retired);
     let last = p.waited.iter().find(|(queue_key, _)| *queue_key == key).map_or(0, |(_, value)| *value);
-    if let Some(value) = next_queue_wait(last, p.pending.iter().map(|e| e.value)) {
+    // Fence values are appended in increasing order, so the back is newest.
+    if let Some(value) = next_queue_wait(last, p.pending.back().map(|entry| entry.value)) {
         // One wait for the newest value covers every earlier enqueue on
         // this ordered paging fence, including all textures in this batch.
         // SAFETY: our queue and the shared fence of our device.
@@ -201,14 +228,46 @@ fn gate(queue: &ID3D12CommandQueue) {
 
 #[cfg(test)]
 mod tests {
-    use super::next_queue_wait;
+    use super::{next_queue_wait, retire_completed, Pending};
+    use std::collections::VecDeque;
 
     #[test]
     fn one_newest_wait_covers_all_earlier_residency_enqueues() {
-        assert_eq!(next_queue_wait(0, [1, 2, 3, 4].into_iter()), Some(4));
-        assert_eq!(next_queue_wait(2, [1, 3, 4].into_iter()), Some(4));
-        assert_eq!(next_queue_wait(4, [1, 2, 3, 4].into_iter()), None);
-        assert_eq!(next_queue_wait(0, std::iter::empty()), None);
+        assert_eq!(next_queue_wait(0, Some(4)), Some(4));
+        assert_eq!(next_queue_wait(2, Some(4)), Some(4));
+        assert_eq!(next_queue_wait(4, Some(4)), None);
+        assert_eq!(next_queue_wait(0, None), None);
+    }
+
+    #[test]
+    fn completed_pending_entries_retire_only_the_ordered_prefix() {
+        let mut pending = VecDeque::from([
+            Pending { resource: "first", value: 3, key: 10 },
+            Pending { resource: "second", value: 7, key: 20 },
+            Pending { resource: "third", value: 9, key: 30 },
+        ]);
+        let mut retired = Vec::new();
+        retire_completed(&mut pending, 6, |key, value, resource| retired.push((key, value, resource)));
+        assert_eq!(retired, vec![(10, 3, "first")]);
+        assert_eq!(
+            pending.iter().map(|entry| entry.value).collect::<Vec<_>>(),
+            vec![7, 9],
+        );
+
+        retire_completed(&mut pending, 9, |key, value, resource| retired.push((key, value, resource)));
+        assert_eq!(
+            retired,
+            vec![(10, 3, "first"), (20, 7, "second"), (30, 9, "third")],
+        );
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn empty_pending_queue_retires_nothing() {
+        let mut pending: VecDeque<Pending<u8>> = VecDeque::new();
+        let mut retired = Vec::new();
+        retire_completed(&mut pending, u64::MAX, |key, value, resource| retired.push((key, value, resource)));
+        assert!(retired.is_empty());
     }
 }
 
@@ -225,10 +284,7 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
         let mut p = paging();
         let Some(fence) = p.fence.clone() else { return };
         prune(&mut p, &fence, &mut retired);
-        p.pending
-            .iter()
-            .find(|e| e.resource.as_raw() as usize == key)
-            .map(|e| (fence, e.value))
+        p.by_resource.get(&key).copied().map(|value| (fence, value))
     };
     if let Some((fence, value)) = wait {
         ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
