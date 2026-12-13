@@ -537,18 +537,37 @@ fn card_sweep_due(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool {
     true
 }
 
+/// Coalesces a card's drained dirty spans without allocating a second vector.
+fn join_card_ranges(ranges: &mut Vec<(usize, usize)>) {
+    ranges.sort_unstable();
+    let mut written = 0;
+    for read in 0..ranges.len() {
+        let (from, to) = ranges[read];
+        if from >= to {
+            continue;
+        }
+        if written > 0 && from <= ranges[written - 1].1 {
+            ranges[written - 1].1 = ranges[written - 1].1.max(to);
+        } else {
+            ranges[written] = (from, to);
+            written += 1;
+        }
+    }
+    ranges.truncate(written);
+}
+
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     if !card_sweep_due(&CARD_ANY_DIRTY, &CARD_ACTIVE_SENT) {
         return Vec::new();
     }
-    let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::with_capacity(carded.len());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
     carded.retain(|weak| {
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
-        let ranges = shadow
+        let mut ranges = shadow
             .card
             .as_ref()
             .map(|c| {
@@ -564,7 +583,8 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             })
             .unwrap_or_default();
         if !ranges.is_empty() {
-            out.push((shadow, joined(ranges)));
+            join_card_ranges(&mut ranges);
+            out.push((shadow, ranges));
         }
         true
     });
@@ -7135,5 +7155,39 @@ mod wide_chunk_tests {
             .expect("worker pool hung on follow-up batch after panic");
         handle2.join().expect("follow-up wrapper thread failed");
         assert_eq!(after.load(Ordering::Relaxed), 16);
+    }
+}
+
+
+#[cfg(test)]
+mod card_dirty_join_tests {
+    use super::join_card_ranges;
+
+    #[test]
+    fn card_dirty_ranges_join_in_place_without_losing_gaps() {
+        let mut ranges = vec![(40, 48), (8, 16), (12, 20), (20, 24), (64, 64), (32, 36)];
+        let capacity = ranges.capacity();
+        join_card_ranges(&mut ranges);
+        assert_eq!(ranges, vec![(8, 24), (32, 36), (40, 48)]);
+        assert!(ranges.capacity() >= capacity);
+    }
+
+
+    #[test]
+    fn card_dirty_join_matches_reference_for_small_interval_sets() {
+        use super::joined;
+        let intervals: Vec<_> = (0..=4)
+            .flat_map(|a| (0..=4).map(move |b| (a, b)))
+            .collect();
+        for &a in &intervals {
+            for &b in &intervals {
+                for &c in &intervals {
+                    let mut input = vec![a, b, c];
+                    let expected = joined(input.iter().copied().filter(|r| r.0 < r.1).collect());
+                    join_card_ranges(&mut input);
+                    assert_eq!(input, expected, "input intervals: {a:?}, {b:?}, {c:?}");
+                }
+            }
+        }
     }
 }
