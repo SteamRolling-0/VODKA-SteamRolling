@@ -364,6 +364,30 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+/// The exact raw-address write path is opt-in until its workload behaviour
+/// has been validated in-game. Unset keeps the established conservative path.
+fn precise_memory_writes_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let value = std::env::var("LARP_PRECISE_MEMORY_WRITES").ok();
+        let enabled = parse_precise_memory_writes(value.as_deref());
+        tracing::info!(
+            enabled,
+            "perf: precise static raw-address write ranges (LARP_PRECISE_MEMORY_WRITES, default off)"
+        );
+        enabled
+    })
+}
+
+fn parse_precise_memory_writes(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
 /// Sorts and coalesces absolute write spans in place.
 fn merge_write_ranges(ranges: &mut Vec<(u64, u64)>) {
     ranges.sort_unstable_by_key(|range| range.0);
@@ -385,13 +409,25 @@ fn merge_write_ranges(ranges: &mut Vec<(u64, u64)>) {
 
 #[cfg(test)]
 mod exact_write_range_tests {
-    use super::merge_write_ranges;
+    use super::{merge_write_ranges, parse_precise_memory_writes};
 
     #[test]
     fn merges_overlapping_and_adjacent_write_spans() {
         let mut ranges = vec![(30, 40), (10, 20), (18, 25), (25, 28), (80, 90)];
         merge_write_ranges(&mut ranges);
         assert_eq!(ranges, vec![(10, 28), (30, 40), (80, 90)]);
+    }
+
+    #[test]
+    fn precise_write_path_requires_explicit_opt_in() {
+        assert!(!parse_precise_memory_writes(None));
+        assert!(!parse_precise_memory_writes(Some("0")));
+        assert!(!parse_precise_memory_writes(Some("off")));
+        assert!(!parse_precise_memory_writes(Some("invalid")));
+        assert!(parse_precise_memory_writes(Some("1")));
+        assert!(parse_precise_memory_writes(Some("on")));
+        assert!(parse_precise_memory_writes(Some("true")));
+        assert!(parse_precise_memory_writes(Some(" YES ")));
     }
 }
 
@@ -3883,7 +3919,10 @@ impl State {
         // Narrow only when every raw-address store is static, has a known
         // conservative width, and resolves to a bound root descriptor.
         // Any dynamic, unknown, replaced, or non-root address keeps the broad path.
-        let mut precise = writes && precise_allowed && shader.memory_writes_complete;
+        let mut precise = writes
+            && precise_allowed
+            && precise_memory_writes_enabled()
+            && shader.memory_writes_complete;
         if precise {
             for write in &shader.memory_writes {
                 let Some(slot) = write.slot else {
