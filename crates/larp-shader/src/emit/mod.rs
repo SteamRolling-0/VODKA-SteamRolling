@@ -320,6 +320,10 @@ pub struct HostShader {
     pub root_uav_writes: Vec<u8>,
     /// False if a possible descriptor store could not be classified safely.
     pub root_uav_writes_complete: bool,
+    /// Root-table UAV descriptor entries that may be written.
+    pub table_uav_writes: Vec<crate::resource::TableUavWrite>,
+    /// False if a possible table descriptor write could not be classified.
+    pub table_uav_writes_complete: bool,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
     /// Table descriptors (root parameter, dword in the table), in order,
@@ -478,6 +482,8 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         memory_writes_complete: true,
         root_uav_writes: Vec::new(),
         root_uav_writes_complete: true,
+        table_uav_writes: Vec::new(),
+        table_uav_writes_complete: true,
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
         half_accesses: 0,
@@ -1508,6 +1514,8 @@ fn emit_program(
         memory_writes_complete: res.memory_writes_complete,
         root_uav_writes: res.root_uav_writes.clone(),
         root_uav_writes_complete: res.root_uav_writes_complete,
+        table_uav_writes: res.table_uav_writes.clone(),
+        table_uav_writes_complete: res.table_uav_writes_complete,
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
         half_accesses: l.half_accesses,
