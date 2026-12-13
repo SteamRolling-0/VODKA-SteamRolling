@@ -731,6 +731,18 @@ impl Recording {
         !result.timed_out()
     }
 
+    /// Wait for CLOSE without periodic polling. The caller holds the inner
+    /// lock, so a worker cannot publish completion between the final check
+    /// and registering this waiter; the closing worker observes the waiter
+    /// and notifies after releasing the same lock.
+    fn wait_until_done(&self, mut inner: std::sync::MutexGuard<'_, Inner>) {
+        self.waiters.fetch_add(1, AcqRel);
+        while !self.done() {
+            inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+        self.waiters.fetch_sub(1, Release);
+    }
+
     fn run_guarded(self: &Arc<Self>) {
         // An inline caller must finish its work before returning.
         let _ = self.run_slice(false);
@@ -1158,7 +1170,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             let inner = held(&target.inner);
             if !target.done() {
                 let start = (threshold != 0).then(std::time::Instant::now);
-                target.wait_for_change(inner, true, std::time::Duration::from_millis(1));
+                target.wait_until_done(inner);
                 if let Some(start) = start {
                     sleep_us += start.elapsed().as_micros() as u64;
                     waits += 1;
@@ -2116,9 +2128,15 @@ mod scheduler_tests {
                 let waiter = scope.spawn(move || {
                     let mut inner = held(&r.inner);
                     tx.send(()).unwrap();
-                    while if whole { !r.done() } else { r.translated.load(Acquire) == 0 } {
-                        assert!(r.wait_for_change(inner, whole, std::time::Duration::from_secs(5)));
-                        inner = held(&r.inner);
+                    if whole {
+                        if !r.done() {
+                            r.wait_until_done(inner);
+                        }
+                    } else {
+                        while r.translated.load(Acquire) == 0 {
+                            assert!(r.wait_for_change(inner, false, std::time::Duration::from_secs(5)));
+                            inner = held(&r.inner);
+                        }
                     }
                 });
                 rx.recv().unwrap();
