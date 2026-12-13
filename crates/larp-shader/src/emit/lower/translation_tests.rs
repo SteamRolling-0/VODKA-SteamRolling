@@ -257,7 +257,8 @@ mod scalar_buffer_load_tests {
         }
         words.extend_from_slice(&s_buffer_load(op, 16, 12));
         for k in 0..count {
-            words.push(vop1(0x001, 0, 256 + 16 + u16::from(k)));
+            // SMEM scalar loads write SGPR s16..s31; VOP1 reads those SGPRs here.
+            words.push(vop1(0x001, 0, 16 + u16::from(k)));
             words.extend_from_slice(&buffer_store_dword(0, 8, 4 * u16::from(k)));
         }
         words.push(S_ENDPGM);
