@@ -958,7 +958,7 @@ pub(crate) fn writes_marked(
     writes_marked_into(start, end, guarded, marks, &mut out).map(|now| (now, out))
 }
 
-fn writes_marked_into(
+pub(crate) fn writes_marked_into(
     start: usize,
     end: usize,
     guarded: bool,
