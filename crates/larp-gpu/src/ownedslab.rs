@@ -27,7 +27,7 @@
 //! and the heap being filled; a committed buffer each kept the bytes alive.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
@@ -112,12 +112,15 @@ struct Now<H> {
 struct Slabs<H> {
     counts: &'static Counts,
     now: Option<Now<H>>,
+    /// One thread may create the next heap while other threads keep placing
+    /// into the current heap. Callers needing a new heap wait without holding
+    /// the slab mutex across the kernel call.
+    making: bool,
 }
 
 impl<H: Clone> Slabs<H> {
-    /// A heap and an offset in it, never placed before, for a buffer of
-    /// `size` bytes, made by `make` if the last does not hold it; `None`
-    /// for a copy to commit on its own.
+    /// Test-only synchronous reference path for the placement accounting tests.
+    #[cfg(test)]
     fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
         if size == 0 || size > LARGEST {
             return None;
@@ -165,12 +168,22 @@ static SHARED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
 };
-static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None });
-static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None });
+static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+    counts: &COUNTS,
+    now: None,
+    making: false,
+});
+static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+    counts: &SHARED_COUNTS,
+    now: None,
+    making: false,
+});
+static SLABS_READY: Condvar = Condvar::new();
+static SHARED_READY: Condvar = Condvar::new();
 
 /// A fresh range for an owned copy, or None to commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    SLABS.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(false))
+    place_outside_lock(size, &SLABS, &SLABS_READY, || make(false))
 }
 
 /// Adapted from larpcity/larp#5400. Retain the heap on the resource
@@ -182,7 +195,7 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::
         return None;
     }
     let (heap, offset, placed) = if shared {
-        SHARED.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(true))?
+        place_outside_lock(size, &SHARED, &SHARED_READY, || make(true))?
     } else {
         place(size)?
     };
@@ -192,6 +205,100 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::
     }
     crate::host::note_buffer(if shared { "shared" } else { "unordered access" }, &buffer, size);
     Some((buffer, placed))
+}
+
+/// Resets a creator election if heap creation unwinds, so waiters cannot be stranded.
+struct Making<'a, H> {
+    slabs: &'a Mutex<Slabs<H>>,
+    ready: &'a Condvar,
+    active: bool,
+}
+
+impl<H> Drop for Making<'_, H> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+            state.making = false;
+            self.ready.notify_all();
+        }
+    }
+}
+
+/// Places a copy while keeping the slab mutex out of `CreateHeap`.
+///
+/// A single creator is elected when the current heap cannot fit a request.
+/// The mutex is released for the potentially millisecond-scale kernel call;
+/// meanwhile, smaller requests may still use remaining space in the current
+/// heap. Requests that also need a new heap sleep on the condition variable.
+/// The growth budget is checked again after creation because copies may have
+/// been released while the lock was dropped.
+fn place_outside_lock<H: Clone>(
+    size: u64,
+    slabs: &Mutex<Slabs<H>>,
+    ready: &Condvar,
+    make: impl FnOnce() -> Option<H>,
+) -> Option<(H, u64, Placed)> {
+    if size == 0 || size > LARGEST {
+        return None;
+    }
+    let bytes = size.next_multiple_of(ALIGN);
+    let mut make = Some(make);
+    let mut state = slabs.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some(now) = state.now.as_mut()
+            && let Some((at, end)) = fit(now.next, bytes)
+        {
+            now.next = end;
+            let heap = now.heap.clone();
+            let book = now.book.clone();
+            state.counts.live.fetch_add(bytes, Relaxed);
+            return Some((heap, at, Placed { book, bytes }));
+        }
+        if state.making {
+            state = ready.wait(state).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        if !may_grow(state.counts.live.load(Relaxed), state.counts.kept.load(Relaxed), bytes) {
+            return None;
+        }
+
+        state.making = true;
+        drop(state);
+        let mut making = Making {
+            slabs,
+            ready,
+            active: true,
+        };
+        let heap = make.take().expect("a slab heap is made at most once")();
+        state = slabs.lock().unwrap_or_else(|e| e.into_inner());
+        state.making = false;
+        making.active = false;
+
+        let placed = if let Some(heap) = heap
+            && may_grow(
+                state.counts.live.load(Relaxed),
+                state.counts.kept.load(Relaxed),
+                bytes,
+            )
+        {
+            let counts = state.counts;
+            counts.kept.fetch_add(HEAP, Relaxed);
+            let book = Arc::new(Book { counts });
+            let (at, end) = fit(0, bytes).expect("every eligible copy fits a fresh slab");
+            counts.live.fetch_add(bytes, Relaxed);
+            let placed = Placed { book: book.clone(), bytes };
+            state.now = Some(Now {
+                heap: heap.clone(),
+                next: end,
+                book,
+            });
+            Some((heap, at, placed))
+        } else {
+            None
+        };
+        ready.notify_all();
+        return placed;
+    }
 }
 
 fn properties(shared: bool) -> D3D12_HEAP_PROPERTIES {
@@ -249,6 +356,75 @@ mod tests {
     }
 
     #[test]
+    fn heap_creation_releases_the_slab_lock_for_existing_capacity() {
+        use std::sync::Barrier;
+
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+            making: false,
+        });
+        let ready = Condvar::new();
+        let seed = place_outside_lock(ALIGN, &slabs, &ready, || Some(1)).unwrap();
+        {
+            let mut state = slabs.lock().unwrap_or_else(|e| e.into_inner());
+            state.now.as_mut().unwrap().next = HEAP - ALIGN;
+        }
+
+        let entered = Barrier::new(2);
+        let release = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                place_outside_lock(2 * ALIGN, &slabs, &ready, || {
+                    entered.wait();
+                    release.wait();
+                    Some(2)
+                })
+            });
+            entered.wait();
+
+            // The first thread is blocked inside the simulated heap creation.
+            // This request still fits the old heap and must not wait for it.
+            let second = place_outside_lock(ALIGN, &slabs, &ready, || {
+                panic!("a remaining old-heap range should satisfy this request")
+            })
+            .expect("remaining slab capacity should remain usable during heap creation");
+            assert_eq!((second.0, second.1), (1, HEAP - ALIGN));
+
+            release.wait();
+            let first = first
+                .join()
+                .unwrap()
+                .expect("the new slab should be installed");
+            assert_eq!((first.0, first.1), (2, 0));
+            drop((first, second));
+        });
+        drop(seed);
+    }
+
+    #[test]
+    fn panicking_heap_creation_does_not_strand_waiters() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+            making: false,
+        });
+        let ready = Condvar::new();
+        let failed = catch_unwind(AssertUnwindSafe(|| {
+            place_outside_lock(ALIGN, &slabs, &ready, || panic!("simulated heap creation panic"))
+        }));
+        assert!(failed.is_err());
+        assert!(!slabs.lock().unwrap_or_else(|e| e.into_inner()).making);
+        let placed = place_outside_lock(ALIGN, &slabs, &ready, || Some(7))
+            .expect("a later creator must proceed after the panic");
+        assert_eq!((placed.0, placed.1), (7, 0));
+    }
+
+    #[test]
     fn shared_placements_match_the_committed_buffer_mapping_and_have_their_own_budget() {
         use windows::Win32::Graphics::Direct3D12::*;
         let shared = properties(true);
@@ -288,6 +464,7 @@ mod tests {
         let mut slabs = Slabs::<u32> {
             counts: c,
             now: None,
+            making: false,
         };
         let a = slabs.place(1, || Some(1)).unwrap();
         let b = slabs.place(ALIGN + 1, || unreachable!()).unwrap();
@@ -315,6 +492,7 @@ mod tests {
         let mut slabs = Slabs::<u32> {
             counts: c,
             now: None,
+            making: false,
         };
         let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
         let mut forever = Vec::new();
