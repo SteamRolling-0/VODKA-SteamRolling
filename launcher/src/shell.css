@@ -201,10 +201,11 @@ select:disabled {
   font-family: var(--font-display);
   font-style: italic;
   font-weight: 900;
-  font-stretch: 118%;
-  font-size: 30px;
-  line-height: 0.86;
-  letter-spacing: -0.02em;
+  font-stretch: 100%;
+  font-size: 20px;
+  line-height: 0.9;
+  letter-spacing: -0.06em;
+  white-space: nowrap;
   text-transform: uppercase;
   color: var(--fg);
 }
@@ -1603,7 +1604,14 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   }
 
   .wordmark-name {
+    font-size: 0;
+    letter-spacing: 0;
+  }
+
+  .wordmark-name::after {
+    content: "VODKA";
     font-size: 15px;
+    letter-spacing: -0.02em;
   }
 
   .wordmark-by,
