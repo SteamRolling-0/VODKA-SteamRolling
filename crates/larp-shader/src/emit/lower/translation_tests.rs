@@ -221,6 +221,13 @@ mod scalar_buffer_load_tests {
         ]
     }
 
+    const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25,
+        ]
+    }
+
     const fn s_buffer_load(op: u8, dst: u8, base: u8) -> [u32; 2] {
         [
             0x3D << 26 | (op as u32) << 18 | (dst as u32) << 6 | (base as u32 >> 1),
@@ -242,7 +249,7 @@ mod scalar_buffer_load_tests {
         } else {
             words.push(s_mov_b32(6, 160));
         }
-        words.extend_from_slice(&super::super::int_image_load_tests::s_load_dwordx4(8, 4));
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
         if heap {
             words.extend_from_slice(&s_load_dwordx4_at(12, 6, 1));
         } else {
