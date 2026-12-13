@@ -2975,7 +2975,7 @@ impl Shadow {
     /// may be writing it at this moment. Under the snapshot's lock, which
     /// [`Shadow::merge_under_writes`] holds while it reads title memory
     /// and puts the title's bytes into the copy and the snapshot: the two
-    /// never see each other half done. `now` and `title` are scratch
+    /// never see each other half done. `now`, `title`, `runs` and `failed` are scratch
     /// memory. Returns the bytes written to title memory.
     pub(crate) fn relay_merge(
         &self,
