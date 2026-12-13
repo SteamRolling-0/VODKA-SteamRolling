@@ -10137,7 +10137,7 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    for &(i, lo, hi, at) in &pieces {
+                    for &(i, lo, hi, at) in pieces.iter() {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
@@ -10171,7 +10171,7 @@ impl Host {
                 // SAFETY: the mapping of the fetched bytes, `total` of
                 // them; the copy into it has run.
                 let gpu = unsafe { std::slice::from_raw_parts((*data + at as usize) as *const u8, hi - lo) };
-                let merged = plan.ranges[i].shadow.card_merge(lo, gpu, &mut title);
+                let merged = plan.ranges[i].shadow.card_merge(lo, gpu, title);
                 written[i] += merged;
             }
         }
@@ -11613,7 +11613,8 @@ impl Host {
                     std::cell::RefCell::new(CardBackScratch::default());
             }
             CARD_BACK_SCRATCH.with(|scratch| {
-                self.card_back(card, &mut submitted, &mut scratch.borrow_mut());
+                let mut scratch = scratch.borrow_mut();
+                self.card_back(card, &mut submitted, &mut scratch);
             });
         }
         hand_back(&back);
