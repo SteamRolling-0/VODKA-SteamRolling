@@ -890,6 +890,14 @@ fn outside_sorted(ranges: &[(usize, usize)], skip: &[(usize, usize)]) -> Vec<(us
     out
 }
 
+/// Per-thread range scratch for grouping adjacent refresh pieces. A
+/// submission can refresh many copies in succession, so retain the capacity
+/// instead of allocating a new group vector for every copy.
+thread_local! {
+    static UPDATE_GROUP_SCRATCH: std::cell::RefCell<Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -3415,65 +3423,72 @@ impl Shadow {
         let mut i = 0;
         // Reuse the per-group range list instead of allocating one Vec for
         // every adjacent-page group in this refresh.
-        let mut group = Vec::new();
-        while i < pieces.len() {
-            let span = pieces[i].2;
-            let mut k = i + 1;
-            while k < pieces.len() && pieces[k].2 == span && pieces[k].0 / PAGE <= (pieces[k - 1].1 - 1) / PAGE + 1 {
-                k += 1;
-            }
+        UPDATE_GROUP_SCRATCH.with(|scratch| {
+            let mut group = scratch.borrow_mut();
             group.clear();
-            group.extend(pieces[i..k].iter().map(|&(a, b, _)| (a, b)));
-            i = k;
-            let (first, last) = (group[0].0, group[group.len() - 1].1);
-            if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-                #[cfg(feature = "diagnostics")]
-                let asking = std::time::Instant::now();
-                let copied = WATCH_SCRATCH.with(|cell| {
-                    let mut written = cell.borrow_mut();
-                    let now = crate::watch::writes_marked_into(first, last, true, None, &mut written)?;
-                    if self.watched.load(Ordering::Relaxed) == 0 {
-                        let _ = self.watched.compare_exchange(
-                            0,
-                            1,
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                        );
-                    }
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        crate::watch::observe(first, last);
-                        let us = asking.elapsed().as_micros() as u64;
-                        crate::regions::asked(first, us);
-                        crate::askwhy::asked(first, last, us);
-                    }
-                    let subs = if written.is_empty() {
-                        Vec::new()
-                    } else {
-                        crate::watch::subpages(first, last)
-                    };
-                    let copied = self.copy_stale_pieces(&group, span, now, &written, &subs);
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        use crate::copystat::{C, add};
-                        let asked: usize = group.iter().map(|r| r.1 - r.0).sum();
-                        add(C::Checked, asked as u64);
-                        add(C::Unchanged, asked.saturating_sub(copied) as u64);
-                    }
-                    Some(copied)
-                });
-                if let Some(copied) = copied {
-                    bytes += copied;
-                    continue;
+            while i < pieces.len() {
+                let span = pieces[i].2;
+                let mut k = i + 1;
+                while k < pieces.len() && pieces[k].2 == span && pieces[k].0 / PAGE <= (pieces[k - 1].1 - 1) / PAGE + 1 {
+                    k += 1;
                 }
-                self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+                group.clear();
+                group.extend(pieces[i..k].iter().map(|&(a, b, _)| (a, b)));
+                i = k;
+                let (first, last) = (group[0].0, group[group.len() - 1].1);
+                if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+                    #[cfg(feature = "diagnostics")]
+                    let asking = std::time::Instant::now();
+                    let copied = WATCH_SCRATCH.with(|cell| {
+                        let mut written = cell.borrow_mut();
+                        let now = crate::watch::writes_marked_into(first, last, true, None, &mut written)?;
+                        if self.watched.load(Ordering::Relaxed) == 0 {
+                            let _ = self.watched.compare_exchange(
+                                0,
+                                1,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            );
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            crate::watch::observe(first, last);
+                            let us = asking.elapsed().as_micros() as u64;
+                            crate::regions::asked(first, us);
+                            crate::askwhy::asked(first, last, us);
+                        }
+                        let subs = if written.is_empty() {
+                            Vec::new()
+                        } else {
+                            crate::watch::subpages(first, last)
+                        };
+                        let copied = self.copy_stale_pieces(&group, span, now, &written, &subs);
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            use crate::copystat::{C, add};
+                            let asked: usize = group.iter().map(|r| r.1 - r.0).sum();
+                            add(C::Checked, asked as u64);
+                            add(C::Unchanged, asked.saturating_sub(copied) as u64);
+                        }
+                        Some(copied)
+                    });
+                    if let Some(copied) = copied {
+                        bytes += copied;
+                        continue;
+                    }
+                    self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+                }
+                // Not watched (or nothing asked): copied whole.
+                bytes += group.iter().map(|&(a, b)| self.update_free(a, b)).sum::<usize>();
             }
-            // Not watched (or nothing asked): copied whole.
-            bytes += group.iter().map(|&(a, b)| self.update_free(a, b)).sum::<usize>();
-        }
-        bytes
-    }
+            // Avoid pinning an exceptional number of ranges on this thread.
+            if group.capacity() > 65536 {
+                *group = Vec::new();
+            }
+            bytes
 
+        })
+    }
     /// [`Shadow::copy_stale`] of the pieces of one asking (in order, apart,
     /// in the gap `span`): which pages are stale is decided for all of
     /// them before any page is noted, so a page two pieces share is copied
