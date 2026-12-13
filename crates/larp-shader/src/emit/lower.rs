@@ -2808,6 +2808,65 @@ static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU3
 static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether D3D12 reported native 16-bit shader arithmetic support.
+static HOST_NATIVE_FP16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the selected D3D12 device supports native 16-bit shader arithmetic.
+pub fn set_host_native_fp16(supported: bool) {
+    HOST_NATIVE_FP16.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Force native half lowering in emitter tests, without depending on the test host GPU.
+    pub(super) static TEST_NATIVE_FP16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn native_fp16_requested(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+fn native_fp16_enabled_for(supported: bool, requested: bool) -> bool {
+    supported && requested
+}
+
+/// Native half arithmetic is opt-in until the exact translated shader set
+/// has been exercised on each host driver. The selected device must also
+/// report D3D12_OPTIONS4.Native16BitShaderOpsSupported.
+pub fn native_fp16_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_NATIVE_FP16.get() {
+        return enabled;
+    }
+    static REQUESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    native_fp16_enabled_for(
+        HOST_NATIVE_FP16.load(std::sync::atomic::Ordering::Relaxed),
+        *REQUESTED.get_or_init(|| {
+            std::env::var("LARP_FP16_FULL")
+                .ok()
+                .is_some_and(|value| native_fp16_requested(Some(&value)))
+        }),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn native_fp16_switch_is_opt_in_and_honours_capability() {
+    assert!(!native_fp16_requested(None));
+    for value in ["1", "on", "true", "yes"] {
+        assert!(native_fp16_requested(Some(value)), "{value}");
+    }
+    for value in ["0", "off", "false", "no", "unexpected"] {
+        assert!(!native_fp16_requested(Some(value)), "{value}");
+    }
+    assert!(!native_fp16_enabled_for(false, true), "must not enable without D3D12 support");
+    assert!(!native_fp16_enabled_for(true, false), "must remain opt-in");
+    assert!(native_fp16_enabled_for(true, true));
+}
+
 /// Tells the translator whether the host GPU is AMD's (`VendorId == 0x1002`):
 /// the AMD-only forms below are on then. From larpcity/larp's AMD builds.
 pub fn set_host_amd(on: bool) {
@@ -5841,6 +5900,27 @@ impl<'a> Lower<'a> {
     fn f16_narrow(&mut self, f: V, kind: &str, exact: bool) -> V {
         let rtz = self.mode16 == Some(3);
         self.f16_bits(f, rtz, kind, exact)
+    }
+
+    /// Emit one native DXIL half operation from the console's low 16-bit values.
+    /// Callers must already have checked the device capability, rounding mode and modifiers.
+    fn native_half_bin(&mut self, op: &str, a: V, b: V) -> V {
+        let c = self.cur;
+        let i16 = self.s.m.int(16);
+        let half = self.s.half();
+        let [a, b] = [a, b].map(|bits| {
+            let bits = self.s.m.cast(c, Cast::Trunc, bits, i16);
+            self.s.m.cast(c, Cast::Bitcast, bits, half)
+        });
+        let result = match op {
+            "add_f16" => self.s.m.bin(c, Bin::Add, a, b),
+            "sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
+            "subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
+            "mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
+            _ => unreachable!("a native half binary operation"),
+        };
+        let bits = self.s.m.cast(c, Cast::Bitcast, result, i16);
+        self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32)
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even.
@@ -12609,6 +12689,20 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
+        // Keep f32 arithmetic and its two-rounding behaviour for fused operations,
+        // modifiers, and non-nearest modes. Only simple, unmodified binary ops are native.
+        if native_fp16_enabled()
+            && self.mode16 == Some(0)
+            && v.omod == 0
+            && !v.clamp
+            && v.abs == 0
+            && v.neg == 0
+            && matches!(name, "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16")
+        {
+            let (a, b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+            let result = self.native_half_bin(&name[2..], a, b);
+            return self.write_half(inst, result, guard);
+        }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
@@ -12901,12 +12995,18 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let f32t = self.s.t.f32;
+        let native = native_fp16_enabled()
+            && self.mode16 == Some(0)
+            && !v.clamp
+            && v.neg == 0
+            && v.neg_hi == 0
+            && matches!(op, "add_f16" | "mul_f16");
         let mut halves = Vec::new();
         for high in [false, true] {
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;
-                if float {
+                if float && !native {
                     let mut f = self
                         .s
                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
@@ -12920,7 +13020,9 @@ impl<'a> Lower<'a> {
                     xs.push(h);
                 }
             }
-            let r = if float {
+            let r = if native {
+                self.native_half_bin(op, xs[0], xs[1])
+            } else if float {
                 let mut f = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
@@ -17012,6 +17114,45 @@ mod int_image_load_tests {
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
     }
+
+    fn dxil_requires_native_fp16(dxil: &[u8]) -> bool {
+        let container = crate::dxbc::Container::parse(dxil).expect("DXIL container");
+        let features = container
+            .part(crate::dxbc::FourCC(*b"SFI0"))
+            .expect("SFI0 feature part");
+        u64::from_le_bytes(features.data.try_into().expect("eight-byte SFI0")) & 0x4_0000 != 0
+    }
+
+    fn emit_with_native_fp16(body: &[u32], enabled: bool) -> Vec<u8> {
+        let old = super::TEST_NATIVE_FP16.replace(Some(enabled));
+        let native = image_program(body);
+        let program = ir::build(&native.code, native.wave64, native.vgprs).expect("IR build");
+        let dxil = emit_program(&native, &program);
+        super::TEST_NATIVE_FP16.set(old);
+        dxil
+    }
+
+    #[test]
+    fn native_fp16_scalar_and_packed_add_require_the_feature_flag() {
+        // v_add_f16 v0, v1, v2; inputs v1/v2 are initialized by image_program.
+        let scalar = [vop2(0x32, 0, 2, 257)];
+        // v_pk_add_f16 v0, v1, v2 (op_sel_hi:[1,1]).
+        let packed = [0xcc0f_0000, 0x1802_0501];
+        for body in [&scalar[..], &packed[..]] {
+            let widened = emit_with_native_fp16(body, false);
+            let native = emit_with_native_fp16(body, true);
+            assert!(!dxil_requires_native_fp16(&widened));
+            assert!(dxil_requires_native_fp16(&native));
+            assert_ne!(widened, native, "native arithmetic should change the emitted DXIL");
+        }
+
+        // FMA intentionally stays on the existing f32 path to preserve the
+        // title's two-rounding multiply-add behaviour.
+        let fma = [0xd74b_0000, 0x040e_0501];
+        let fused = emit_with_native_fp16(&fma, true);
+        assert!(!dxil_requires_native_fp16(&fused));
+    }
+
 }
 
 #[cfg(test)]

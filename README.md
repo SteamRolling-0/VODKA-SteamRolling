@@ -215,6 +215,7 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | Variable | Effect |
 | --- | --- |
 | `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
+| `LARP_FP16_FULL=1` | Opt in to native 16-bit shader arithmetic when the selected D3D12 device reports support. Off by default until the title's shader set is validated on the target driver; `=0` explicitly disables it. Fused operations and unsupported modes retain FP32 lowering. |
 | `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU copies when free system memory drops below 768 MiB. Off by default. Host copies may take more memory and run slower. |
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
