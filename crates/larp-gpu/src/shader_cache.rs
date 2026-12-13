@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
 use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
-use larp_shader::resource::{MemoryWrite, RootIndexedView};
+use larp_shader::resource::{MemoryWrite, RootIndexedView, TableUavWrite};
 use larp_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
@@ -443,7 +443,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     fn version(&self) -> u32 {
         // Version 3 adds exact raw-address write-footprint metadata.
         // Version 4 adds root-UAV write-slot metadata.
-        4
+        // Version 5 adds table-UAV descriptor entry metadata.
+        5
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -505,7 +506,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH3";
+const MAGIC: &[u8; 4] = b"VSH4";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -629,6 +630,12 @@ fn encode(s: &HostShader) -> Vec<u8> {
     word(&mut out, s.root_uav_writes.len() as u32);
     out.extend(&s.root_uav_writes);
     word(&mut out, u32::from(s.root_uav_writes_complete));
+    word(&mut out, s.table_uav_writes.len() as u32);
+    for write in &s.table_uav_writes {
+        word(&mut out, u32::from(write.slot));
+        word(&mut out, write.entry);
+    }
+    word(&mut out, u32::from(s.table_uav_writes_complete));
     out
 }
 
@@ -742,6 +749,18 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         1 => true,
         _ => return None,
     };
+    let n = r.word()? as usize;
+    let mut table_uav_writes = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        let slot = u8::try_from(r.word()?).ok()?;
+        let entry = r.word()?;
+        table_uav_writes.push(TableUavWrite { slot, entry });
+    }
+    let table_uav_writes_complete = match r.word()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -761,6 +780,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         memory_writes_complete,
         root_uav_writes,
         root_uav_writes_complete,
+        table_uav_writes,
+        table_uav_writes_complete,
     })
 }
 
@@ -804,6 +825,11 @@ mod tests {
             memory_writes_complete: true,
             root_uav_writes: vec![3, 7],
             root_uav_writes_complete: true,
+            table_uav_writes: vec![
+                TableUavWrite { slot: 4, entry: 2 },
+                TableUavWrite { slot: 7, entry: u32::MAX },
+            ],
+            table_uav_writes_complete: true,
         };
         let encoded = encode(&shader);
         assert_eq!(decode(&encoded), Some(shader.clone()));
@@ -811,6 +837,7 @@ mod tests {
         let mut incomplete = shader;
         incomplete.memory_writes_complete = false;
         incomplete.root_uav_writes_complete = false;
+        incomplete.table_uav_writes_complete = false;
         assert_eq!(decode(&encode(&incomplete)), Some(incomplete));
     }
 
