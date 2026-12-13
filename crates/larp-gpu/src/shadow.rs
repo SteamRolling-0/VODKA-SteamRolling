@@ -725,6 +725,22 @@ impl std::ops::Deref for Pending {
     }
 }
 
+/// Per-thread temporary storage for settling writes beneath in-flight GPU work.
+#[derive(Default)]
+struct MergeUnderWritesScratch {
+    busy: Vec<(usize, usize)>,
+    title: Vec<u8>,
+    stale: Vec<usize>,
+    runs: Vec<(usize, usize)>,
+}
+
+thread_local! {
+    /// merge_under_writes can run repeatedly while a submission settles
+    /// older flights; keep its page and range work buffers between calls.
+    static MERGE_UNDER_WRITES_SCRATCH: std::cell::RefCell<MergeUnderWritesScratch> =
+        std::cell::RefCell::new(MergeUnderWritesScratch::default());
+}
+
 #[derive(Default)]
 struct Flights(std::collections::HashMap<(usize, usize), (u32, u64)>);
 
@@ -3285,130 +3301,116 @@ impl Shadow {
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
-        // Memory the GPU owns: the title's bytes are never put in.
         if from >= to || self.owned {
             return false;
         }
-        // Not the closed ranges ([`Shadow::closing`]): a card copy of a
-        // flight writes them over whatever is put in now, and the step
-        // that reads them is itself done on the card behind it.
-        let busy: Vec<(usize, usize)> = {
-            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            pending
-                .iter()
-                .filter(|&&(a, e)| a < to && e > from && !pending.closed(&(a, e)))
-                .map(|&(a, e)| (a.max(from), e.min(to)))
-                .collect()
-        };
-        if busy.is_empty() {
-            return false;
-        }
-        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
-            MERGE_SETTLES[0].fetch_add(1, Ordering::Relaxed);
-            return true;
-        }
-        let base = start / PAGE;
-        let mut title = vec![0u8; PAGE];
-        // These scratch vectors serve every busy range/page in this settle.
-        let mut stale = Vec::new();
-        let mut runs = Vec::new();
-        for (a, e) in busy {
-            // As the refresh itself asks (`update_free`): the journal if
-            // the submission's asking covered the range, else the kernel,
-            // else the guards. The journal alone said nothing for copies
-            // of view memory, which is guarded and not write-watched, and
-            // those were all of one run's cases: the flights were settled
-            // 4-5 times a frame for "0 pages looked at".
-            let Some(now) = WATCH_SCRATCH.with(|cell| {
-                let mut written = cell.borrow_mut();
-                let now = crate::watch::writes_into(a, e, &mut written)?;
-                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                stale.clear();
-                stale.extend(
-                    written
+        MERGE_UNDER_WRITES_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let MergeUnderWritesScratch { busy, title, stale, runs } = &mut *scratch;
+            busy.clear();
+            {
+                let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                busy.extend(
+                    pending
                         .iter()
-                        .filter(|&&(page, write)| {
-                            page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at)
-                        })
-                        .map(|&(page, _)| page),
+                        .filter(|&&(a, e)| a < to && e > from && !pending.closed(&(a, e)))
+                        .map(|&(a, e)| (a.max(from), e.min(to))),
                 );
-                Some(now)
-            }) else {
-                MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
+            }
+            if busy.is_empty() {
+                return false;
+            }
+            if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+                MERGE_SETTLES[0].fetch_add(1, Ordering::Relaxed);
                 return true;
-            };
-            for &page in &stale {
-                let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
-                if lo >= hi {
-                    continue;
-                }
-                let n = hi - lo;
-                let title = &mut title[..n];
-                // The lock of the copy's reference (the snapshot, or the
-                // CPU's side of a copy in the card's memory), from before
-                // title memory is read until the title's bytes are in: with
-                // the copy-back on its own thread (the module's notes) that thread
-                // puts what the card wrote into title memory and into the
-                // reference under the same lock, and a page read before
-                // such a merge and compared after it would take the card's
-                // bytes for the title's.
-                let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-                // A page that is not there is left as it is, and looked at
-                // again next time.
-                if !crate::host::read_into(lo as *const u8, title) {
-                    continue;
-                }
-                MERGED[0].fetch_add(1, Ordering::Relaxed);
-                let at = lo - start;
-                if self.card.is_some() {
-                    // SAFETY: inside the mapping of the copy's CPU side,
-                    // which only the submitting thread writes.
-                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                    changed_runs_into(title, held, &mut runs);
-                    if runs.len() > *runs_left {
-                        MERGE_SETTLES[3].fetch_add(1, Ordering::Relaxed);
-                        return true;
+            }
+            let base = start / PAGE;
+            title.resize(PAGE, 0);
+            for (a, e) in busy.iter().copied() {
+                let Some(now) = WATCH_SCRATCH.with(|cell| {
+                    let mut written = cell.borrow_mut();
+                    let now = crate::watch::writes_into(a, e, &mut written)?;
+                    let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                    stale.clear();
+                    stale.extend(
+                        written
+                            .iter()
+                            .filter(|&&(page, write)| {
+                                page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at)
+                            })
+                            .map(|&(page, _)| page),
+                    );
+                    Some(now)
+                }) else {
+                    MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
+                    return true;
+                };
+                for &page in stale.iter() {
+                    let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
+                    if lo >= hi {
+                        continue;
                     }
-                    *runs_left -= runs.len();
-                    for &(r, m) in &runs {
-                        held[r..r + m].copy_from_slice(&title[r..r + m]);
-                        self.card_changed(at + r, at + r + m);
-                        MERGED[1].fetch_add(1, Ordering::Relaxed);
-                        MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                    let n = hi - lo;
+                    let page_title = &mut title[..n];
+                    let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+                    if !crate::host::read_into(lo as *const u8, page_title) {
+                        continue;
                     }
-                } else {
-                    let Some(snapshot) = before.as_mut() else {
-                        MERGE_SETTLES[2].fetch_add(1, Ordering::Relaxed);
-                        return true;
-                    };
-                    // SAFETY: the snapshot's allocation holds the copy's
-                    // bytes at the copy's offsets (`writing`), and these
-                    // are in a declared range.
-                    let held = unsafe { std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(at), n) };
-                    changed_runs_into(title, held, &mut runs);
-                    for &(r, m) in &runs {
-                        // SAFETY: inside the copy's mapping. The card may be
-                        // writing the copy beside these bytes; they are
-                        // written here and nothing around them.
-                        unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
-                        held[r..r + m].copy_from_slice(&title[r..r + m]);
-                        MERGED[1].fetch_add(1, Ordering::Relaxed);
-                        MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                    MERGED[0].fetch_add(1, Ordering::Relaxed);
+                    let at = lo - start;
+                    if self.card.is_some() {
+                        // SAFETY: inside the mapping of the copy's CPU side,
+                        // which only the submitting thread writes.
+                        let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
+                        changed_runs_into(page_title, held, runs);
+                        if runs.len() > *runs_left {
+                            MERGE_SETTLES[3].fetch_add(1, Ordering::Relaxed);
+                            return true;
+                        }
+                        *runs_left -= runs.len();
+                        for &(r, m) in runs.iter() {
+                            held[r..r + m].copy_from_slice(&page_title[r..r + m]);
+                            self.card_changed(at + r, at + r + m);
+                            MERGED[1].fetch_add(1, Ordering::Relaxed);
+                            MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                        }
+                    } else {
+                        let Some(snapshot) = before.as_mut() else {
+                            MERGE_SETTLES[2].fetch_add(1, Ordering::Relaxed);
+                            return true;
+                        };
+                        // SAFETY: the snapshot allocation holds the copy's
+                        // bytes at the copy's offsets, and these are in a
+                        // declared range.
+                        let held = unsafe { std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(at), n) };
+                        changed_runs_into(page_title, held, runs);
+                        for &(r, m) in runs.iter() {
+                            // SAFETY: inside the copy's mapping. The card may
+                            // be writing beside these bytes; only this run
+                            // is written here.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(page_title.as_ptr().add(r), self.data.add(at + r), m)
+                            };
+                            held[r..r + m].copy_from_slice(&page_title[r..r + m]);
+                            MERGED[1].fetch_add(1, Ordering::Relaxed);
+                            MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                        }
                     }
-                }
-                drop(before);
-                // Taken, if the range holds all of the page that is in the
-                // copy; else the rest of it is the refresh's, which notes
-                // only whole pages, and the page is looked at again.
-                if (page * PAGE).max(start) >= a && ((page + 1) * PAGE).min(end) <= e {
-                    let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(at) = copied.get_mut(page - base) {
-                        *at = now;
+                    drop(before);
+                    if (page * PAGE).max(start) >= a && ((page + 1) * PAGE).min(end) <= e {
+                        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(at) = copied.get_mut(page - base) {
+                            *at = now;
+                        }
                     }
                 }
             }
-        }
-        false
+            if busy.capacity() > 8192 { *busy = Vec::new(); }
+            if stale.capacity() > 8192 { *stale = Vec::new(); }
+            if runs.capacity() > 8192 { *runs = Vec::new(); }
+            if title.capacity() > (PAGE * 4) { *title = Vec::new(); }
+            false
+        })
     }
 
     /// At submission: copies what changed of `[address, address + len)`
@@ -7189,5 +7191,26 @@ mod card_dirty_join_tests {
                 }
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod merge_under_writes_scratch_tests {
+    use super::changed_runs_into;
+
+    #[test]
+    fn changed_run_scratch_is_cleared_and_reused_between_pages() {
+        let now = [0, 1, 9, 9, 4, 5, 6, 7, 8, 9];
+        let was = [0, 1, 2, 3, 4, 0, 6, 0, 8, 0];
+        let mut runs = Vec::new();
+
+        changed_runs_into(&now, &was, &mut runs);
+        assert_eq!(runs, vec![(2, 2), (5, 1), (7, 1), (9, 1)]);
+        let capacity = runs.capacity();
+
+        changed_runs_into(&now, &now, &mut runs);
+        assert!(runs.is_empty());
+        assert!(runs.capacity() >= capacity);
     }
 }
