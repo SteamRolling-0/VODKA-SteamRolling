@@ -624,6 +624,8 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
+        memory_writes: Vec::new(),
+        memory_writes_complete: true,
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
         half_accesses: 0,
