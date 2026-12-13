@@ -985,6 +985,20 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[derive(Default)]
+struct UpdateRangeScratch {
+    busy: Vec<(usize, usize)>,
+    gaps: Vec<(usize, usize)>,
+}
+
+thread_local! {
+    /// Shadow updates are frequent and often run on the same refresh workers;
+    /// retain both interval buffers between calls on each worker.
+    static UPDATE_RANGE_SCRATCH: std::cell::RefCell<UpdateRangeScratch> =
+        std::cell::RefCell::new(UpdateRangeScratch::default());
+}
+
+
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -3447,7 +3461,6 @@ impl Shadow {
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
         let _zone = larp_tracy::zone_fine!("mirror: bring a range up to date");
-        // Memory the GPU owns: the copy holds its bytes.
         if self.owned {
             return 0;
         }
@@ -3456,68 +3469,67 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
-        // Sort the pending ranges once, then derive their complement once.
-        // The same free spans feed diagnostics, final-range handling and the
-        // ordinary refresh below; previously each consumer cloned and sorted
-        // the busy vector independently.
-        let full = [(from, to)];
-        let gaps = if busy.is_empty() {
-            None
-        } else {
-            busy.sort_unstable();
-            Some(outside_sorted(&full, &busy))
-        };
-        let free = gaps.as_deref().unwrap_or(&full);
+        UPDATE_RANGE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let UpdateRangeScratch { busy, gaps } = &mut *scratch;
+            busy.clear();
+            busy.extend(
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .copied()
+                    .filter(|&(a, e)| a < to && e > from),
+            );
+            // Sort pending ranges once, then derive their complement once.
+            // Reuse both vectors across calls on this refresh worker.
+            let full = [(from, to)];
+            let free: &[(usize, usize)] = if busy.is_empty() {
+                &full
+            } else {
+                busy.sort_unstable();
+                outside_sorted_into(&full, busy, gaps);
+                gaps
+            };
 
-        // Diagnostics: the bytes left alone under shader writes
-        // (`crate::askwhy`).
-        #[cfg(feature = "diagnostics")]
-        if !busy.is_empty() && crate::askwhy::on() {
-            let left: usize = free.iter().map(|r| r.1 - r.0).sum();
-            crate::askwhy::busy(to - from - left);
-        }
-        // Diagnostics: the write-combined heap's bytes asked about, by
-        // class (`crate::wcheap`).
-        #[cfg(feature = "diagnostics")]
-        if crate::regions::meets_wc_heap(from, to - from) {
-            crate::wcheap::refresh(&self.held, free);
-        }
-        // Final ranges there (`crate::finals`): taken once per generation,
-        // never asked about; the rest as below.
-        if crate::finals::touches(from, to) {
-            if let Some(bytes) = self.update_final(free) {
-                return bytes;
-            }
-        }
-        if let Some(gaps) = gaps {
-            // Around ranges shaders are writing: the free gaps, each as below
-            // (in the world most submissions have such ranges; copying the
-            // gaps whole cost ~1 s per frame).
             #[cfg(feature = "diagnostics")]
-            {
-                GAPS[0].fetch_add(1, Ordering::Relaxed);
-                GAPS[1].fetch_add(gaps.len() as u64, Ordering::Relaxed);
+            if !busy.is_empty() && crate::askwhy::on() {
+                let left: usize = free.iter().map(|r| r.1 - r.0).sum();
+                crate::askwhy::busy(to - from - left);
             }
-            return gaps.into_iter().map(|(a, e)| self.update_free(a, e)).sum();
-        }
-        self.update_free(from, to)
+            #[cfg(feature = "diagnostics")]
+            if crate::regions::meets_wc_heap(from, to - from) {
+                crate::wcheap::refresh(&self.held, free);
+            }
+            let bytes = if crate::finals::touches(from, to) {
+                if let Some(bytes) = self.update_final(free) {
+                    bytes
+                } else if busy.is_empty() {
+                    self.update_free(from, to)
+                } else {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        GAPS[0].fetch_add(1, Ordering::Relaxed);
+                        GAPS[1].fetch_add(gaps.len() as u64, Ordering::Relaxed);
+                    }
+                    gaps.iter().map(|&(a, e)| self.update_free(a, e)).sum()
+                }
+            } else if busy.is_empty() {
+                self.update_free(from, to)
+            } else {
+                #[cfg(feature = "diagnostics")]
+                {
+                    GAPS[0].fetch_add(1, Ordering::Relaxed);
+                    GAPS[1].fetch_add(gaps.len() as u64, Ordering::Relaxed);
+                }
+                gaps.iter().map(|&(a, e)| self.update_free(a, e)).sum()
+            };
+            if busy.capacity() > 8192 { *busy = Vec::new(); }
+            if gaps.capacity() > 8192 { *gaps = Vec::new(); }
+            bytes
+        })
     }
 
-    /// [`Shadow::update`] of `gaps` (in order, apart; where no shader
-    /// writes) when final ranges lie there (`crate::finals::refresh`):
-    /// their parts the copy does not hold at their generation are copied,
-    /// the others left alone with nothing asked, and the rest of each gap
-    /// is brought up to date as
-    /// [`Shadow::update_free`] does ([`Shadow::update_pieces`]). `None`
-    /// (nothing done) if no final range meets a gap.
     fn update_final(&self, gaps: &[(usize, usize)]) -> Option<usize> {
         let mut any = false;
         let mut bytes = 0;
@@ -7241,6 +7253,33 @@ mod merge_under_writes_scratch_tests {
         changed_runs_into(&now, &now, &mut runs);
         assert!(runs.is_empty());
         assert!(runs.capacity() >= capacity);
+    }
+}
+
+#[cfg(test)]
+mod reusable_complement_tests {
+    use super::{outside_sorted, outside_sorted_into};
+
+    #[test]
+    fn reusable_complement_matches_allocating_reference() {
+        let requests = [(1, 3), (3, 4)];
+        let intervals: Vec<_> = (0..=4)
+            .flat_map(|a| (0..=4).map(move |b| (a, b)))
+            .collect();
+        let mut out = vec![(90, 91), (92, 93)];
+        let capacity = out.capacity();
+        for &a in &intervals {
+            for &b in &intervals {
+                for &c in &intervals {
+                    let mut skip = vec![a, b, c];
+                    skip.sort_unstable();
+                    let expected = outside_sorted(&requests, &skip);
+                    outside_sorted_into(&requests, &skip, &mut out);
+                    assert_eq!(out, expected, "skip ranges: {a:?}, {b:?}, {c:?}");
+                    assert!(out.capacity() >= capacity);
+                }
+            }
+        }
     }
 }
 
