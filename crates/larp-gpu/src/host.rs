@@ -4190,6 +4190,8 @@ struct CardBackScratch {
     pieces: Vec<(usize, usize, usize, u64)>,
     written: Vec<usize>,
     title: Vec<u8>,
+    runs: Vec<(usize, usize)>,
+    failed: Vec<(usize, usize)>,
     seen: std::collections::HashSet<(usize, usize, usize)>,
 }
 
@@ -10088,7 +10090,7 @@ impl Host {
     /// fetched already since the card was last waited for (several
     /// submissions settled together name the same ones).
     fn card_back(&self, plan: &CardPlan, submitted: &mut [u64; 2], scratch: &mut CardBackScratch) {
-        let CardBackScratch { pieces, written, title, seen } = scratch;
+        let CardBackScratch { pieces, written, title, runs, failed, seen } = scratch;
         pieces.clear();
         written.clear();
         seen.clear();
@@ -10171,7 +10173,7 @@ impl Host {
                 // SAFETY: the mapping of the fetched bytes, `total` of
                 // them; the copy into it has run.
                 let gpu = unsafe { std::slice::from_raw_parts((*data + at as usize) as *const u8, hi - lo) };
-                let merged = plan.ranges[i].shadow.card_merge(lo, gpu, title);
+                let merged = plan.ranges[i].shadow.card_merge(lo, gpu, title, runs, failed);
                 written[i] += merged;
             }
         }
