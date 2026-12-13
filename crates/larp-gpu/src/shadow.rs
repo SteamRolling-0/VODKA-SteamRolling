@@ -856,7 +856,12 @@ pub(crate) fn outside(from: usize, to: usize, skip: Vec<(usize, usize)>) -> Vec<
 // so a pending write need only be sorted once and retired at its right edge.
 fn outside_ranges(ranges: &[(usize, usize)], mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     skip.sort_unstable();
-    let mut pending = skip.as_slice();
+    outside_sorted(ranges, &skip)
+}
+
+/// The complement of sorted, possibly overlapping `skip` ranges in `ranges`.
+fn outside_sorted(ranges: &[(usize, usize)], skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut pending = skip;
     let mut out = Vec::with_capacity(ranges.len());
     for &(from, to) in ranges {
         let mut at = from;
@@ -1855,8 +1860,16 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
-    let n = now.len().min(was.len());
     let mut runs = Vec::new();
+    changed_runs_into(now, was, &mut runs);
+    runs
+}
+
+/// Appends changed runs into reusable scratch storage, preserving the exact
+/// run boundaries and the eight-byte equality fast path.
+fn changed_runs_into(now: &[u8], was: &[u8], runs: &mut Vec<(usize, usize)>) {
+    runs.clear();
+    let n = now.len().min(was.len());
     let mut i = 0;
     while i < n {
         // Equal bytes, eight at a time while they last.
@@ -1875,7 +1888,6 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         }
         runs.push((first, i - first));
     }
-    runs
 }
 
 /// Host copies alive (also those only a list, a descriptor pass or a
@@ -3153,6 +3165,9 @@ impl Shadow {
         }
         let base = start / PAGE;
         let mut title = vec![0u8; PAGE];
+        // These scratch vectors serve every busy range/page in this settle.
+        let mut stale = Vec::new();
+        let mut runs = Vec::new();
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
@@ -3160,21 +3175,25 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of one run's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, stale)) = WATCH_SCRATCH.with(|cell| {
+            let Some(now) = WATCH_SCRATCH.with(|cell| {
                 let mut written = cell.borrow_mut();
                 let now = crate::watch::writes_into(a, e, &mut written)?;
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                let stale: Vec<usize> = written
-                    .iter()
-                    .filter(|&&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                    .map(|&(page, _)| page)
-                    .collect();
-                Some((now, stale))
+                stale.clear();
+                stale.extend(
+                    written
+                        .iter()
+                        .filter(|&&(page, write)| {
+                            page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at)
+                        })
+                        .map(|&(page, _)| page),
+                );
+                Some(now)
             }) else {
                 MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
                 return true;
             };
-            for page in stale {
+            for &page in &stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
                 if lo >= hi {
                     continue;
@@ -3201,13 +3220,13 @@ impl Shadow {
                     // SAFETY: inside the mapping of the copy's CPU side,
                     // which only the submitting thread writes.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                    let runs = changed_runs(title, held);
+                    changed_runs_into(title, held, &mut runs);
                     if runs.len() > *runs_left {
                         MERGE_SETTLES[3].fetch_add(1, Ordering::Relaxed);
                         return true;
                     }
                     *runs_left -= runs.len();
-                    for (r, m) in runs {
+                    for &(r, m) in &runs {
                         held[r..r + m].copy_from_slice(&title[r..r + m]);
                         self.card_changed(at + r, at + r + m);
                         MERGED[1].fetch_add(1, Ordering::Relaxed);
@@ -3222,7 +3241,8 @@ impl Shadow {
                     // bytes at the copy's offsets (`writing`), and these
                     // are in a declared range.
                     let held = unsafe { std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(at), n) };
-                    for (r, m) in changed_runs(title, held) {
+                    changed_runs_into(title, held, &mut runs);
+                    for &(r, m) in &runs {
                         // SAFETY: inside the copy's mapping. The card may be
                         // writing the copy beside these bytes; they are
                         // written here and nothing around them.
@@ -3269,42 +3289,43 @@ impl Shadow {
             .copied()
             .filter(|&(a, e)| a < to && e > from)
             .collect();
+        // Sort the pending ranges once, then derive their complement once.
+        // The same free spans feed diagnostics, final-range handling and the
+        // ordinary refresh below; previously each consumer cloned and sorted
+        // the busy vector independently.
+        let full = [(from, to)];
+        let gaps = if busy.is_empty() {
+            None
+        } else {
+            busy.sort_unstable();
+            Some(outside_sorted(&full, &busy))
+        };
+        let free = gaps.as_deref().unwrap_or(&full);
+
         // Diagnostics: the bytes left alone under shader writes
         // (`crate::askwhy`).
         #[cfg(feature = "diagnostics")]
         if !busy.is_empty() && crate::askwhy::on() {
-            let left: usize = outside(from, to, busy.clone()).iter().map(|r| r.1 - r.0).sum();
+            let left: usize = free.iter().map(|r| r.1 - r.0).sum();
             crate::askwhy::busy(to - from - left);
         }
         // Diagnostics: the write-combined heap's bytes asked about, by
         // class (`crate::wcheap`).
         #[cfg(feature = "diagnostics")]
         if crate::regions::meets_wc_heap(from, to - from) {
-            crate::wcheap::refresh(&self.held, &outside(from, to, busy.clone()));
+            crate::wcheap::refresh(&self.held, free);
         }
         // Final ranges there (`crate::finals`): taken once per generation,
         // never asked about; the rest as below.
         if crate::finals::touches(from, to) {
-            if let Some(bytes) = self.update_final(&outside(from, to, busy.clone())) {
+            if let Some(bytes) = self.update_final(free) {
                 return bytes;
             }
         }
-        if !busy.is_empty() {
-            // Around ranges shaders are writing: the gaps, each as below
+        if let Some(gaps) = gaps {
+            // Around ranges shaders are writing: the free gaps, each as below
             // (in the world most submissions have such ranges; copying the
             // gaps whole cost ~1 s per frame).
-            busy.sort_unstable();
-            let mut gaps = Vec::new();
-            let mut at = from;
-            for (a, e) in busy {
-                if a > at {
-                    gaps.push((at, a));
-                }
-                at = at.max(e);
-            }
-            if at < to {
-                gaps.push((at, to));
-            }
             #[cfg(feature = "diagnostics")]
             {
                 GAPS[0].fetch_add(1, Ordering::Relaxed);
@@ -3365,13 +3386,17 @@ impl Shadow {
     fn update_pieces(&self, pieces: &[(usize, usize, (usize, usize))]) -> usize {
         let mut bytes = 0;
         let mut i = 0;
+        // Reuse the per-group range list instead of allocating one Vec for
+        // every adjacent-page group in this refresh.
+        let mut group = Vec::new();
         while i < pieces.len() {
             let span = pieces[i].2;
             let mut k = i + 1;
             while k < pieces.len() && pieces[k].2 == span && pieces[k].0 / PAGE <= (pieces[k - 1].1 - 1) / PAGE + 1 {
                 k += 1;
             }
-            let group: Vec<(usize, usize)> = pieces[i..k].iter().map(|&(a, b, _)| (a, b)).collect();
+            group.clear();
+            group.extend(pieces[i..k].iter().map(|&(a, b, _)| (a, b)));
             i = k;
             let (first, last) = (group[0].0, group[group.len() - 1].1);
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
