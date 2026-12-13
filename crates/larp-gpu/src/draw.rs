@@ -3962,6 +3962,19 @@ impl State {
         }
         if precise {
             merge_write_ranges(&mut write_ranges);
+            if !write_ranges.is_empty() {
+                static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !REPORTED.swap(true, Ordering::Relaxed) {
+                    let bytes = write_ranges.iter().fold(0u64, |total, (start, end)| {
+                        total.saturating_add(end.saturating_sub(*start))
+                    });
+                    tracing::info!(
+                        ranges = write_ranges.len(),
+                        bytes,
+                        "perf: precise raw-address write ranges active"
+                    );
+                }
+            }
         } else {
             write_ranges.clear();
         }
