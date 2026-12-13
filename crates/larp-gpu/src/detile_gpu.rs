@@ -4,7 +4,7 @@ use larp_formats::texture::{Dimension, Layout, Swizzle};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
-use windows::core::s;
+use windows::core::{s, Interface};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::hostmem::Pool;
@@ -245,44 +245,59 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
     Some(params)
 }
 
-/// Records one dispatch and leaves its output ready for CopyTextureRegion.
-/// prepare() established the pipeline and valid resource sizes first.
+/// Records a run of detiles sharing one scratch arena, leaving its output
+/// ready for CopyTextureRegion. One transition pair and one pipeline bind
+/// cover every dispatch in the run; each dispatch still selects its own
+/// source, destination range and dimensions.
 ///
 /// # Safety
 ///
-/// The caller must provide an open graphics command list and keep `prepared`'s
-/// resources alive until the GPU finishes executing the submission.
+/// The caller must provide an open graphics command list, keep every
+/// prepared resource alive until the GPU finishes, and pass only entries
+/// whose output resources are the same scratch arena.
 // SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
-pub(crate) unsafe fn record(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
+pub(crate) unsafe fn record_group(list: &ID3D12GraphicsCommandList, prepared: &[&Prepared]) {
+    if prepared.is_empty() {
+        return;
+    }
     let Some(pass) = pass() else { return };
-    // SAFETY: the caller owns an open list and live resources.
-    unsafe { record_with(pass, list, prepared) };
+    // SAFETY: the caller owns an open list and all resources are live.
+    unsafe { record_group_with(pass, list, prepared) };
 }
 
 // SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
-unsafe fn record_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
-    // SAFETY: the list is open, the resources live through the submission, and
-    // prepare established row, source, and output bounds.
+unsafe fn record_group_with(
+    pass: &Pass,
+    list: &ID3D12GraphicsCommandList,
+    prepared: &[&Prepared],
+) {
+    let Some(first) = prepared.first() else { return };
+    debug_assert!(prepared.iter().all(|p| p.output.as_raw() == first.output.as_raw()));
+    // SAFETY: the caller owns an open list and all resources are live. The
+    // scratch reservations are disjoint, so dispatches have no UAV dependency
+    // on one another; the final state transition orders their copies.
     unsafe {
         list.ResourceBarrier(&[crate::host::transition(
-            &prepared.output,
+            &first.output,
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         )]);
         list.SetComputeRootSignature(&pass.root);
         list.SetPipelineState(&pass.pipeline);
-        list.SetComputeRoot32BitConstants(0, 24, prepared.params.as_ptr().cast(), 0);
-        list.SetComputeRootShaderResourceView(
-            1,
-            prepared.raw.GetGPUVirtualAddress() + prepared.raw_at,
-        );
-        list.SetComputeRootUnorderedAccessView(
-            2,
-            prepared.output.GetGPUVirtualAddress() + prepared.output_at,
-        );
-        list.Dispatch(prepared.params[0].div_ceil(64), prepared.params[1], 1);
+        for item in prepared {
+            list.SetComputeRoot32BitConstants(0, 24, item.params.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(
+                1,
+                item.raw.GetGPUVirtualAddress() + item.raw_at,
+            );
+            list.SetComputeRootUnorderedAccessView(
+                2,
+                item.output.GetGPUVirtualAddress() + item.output_at,
+            );
+            list.Dispatch(item.params[0].div_ceil(64), item.params[1], 1);
+        }
         list.ResourceBarrier(&[crate::host::transition(
-            &prepared.output,
+            &first.output,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
         )]);
@@ -460,7 +475,6 @@ mod tests {
     #[test]
     #[ignore = "requires a D3D12 device"]
     fn gpu_matches_cpu_detile_byte_for_byte() {
-        use windows::core::Interface;
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Dxgi::Common::{
@@ -673,7 +687,7 @@ mod tests {
                 let texture_location = copy_location(&texture, None);
                 let output_location = copy_location(&prepared.output, Some(prepared.footprint));
                 let readback_location = copy_location(&readback, Some(footprint));
-                record_with(&pass, &list, &prepared);
+                record_group_with(&pass, &list, &[&prepared]);
                 list.CopyTextureRegion(&texture_location, 0, 0, 0, &output_location, None);
                 list.ResourceBarrier(&[crate::host::transition(
                     &prepared.output,

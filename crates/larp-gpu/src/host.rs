@@ -8781,7 +8781,8 @@ impl Host {
                         list.ResourceBarrier(barriers);
                         barriers.clear();
                     }
-                    for rop in wave_ops.drain(..) {
+                    let mut pending = wave_ops.drain(..).peekable();
+                    while let Some(rop) = pending.next() {
                         match rop {
                             ResolvedOp::Upload { op_idx, into } => {
                                 if let Op::Upload { buffer, copies, .. } = &ops[op_idx] {
@@ -8801,29 +8802,57 @@ impl Host {
                                 }
                             }
                             ResolvedOp::GpuUpload { op_idx, into } => {
-                                if let Op::GpuUpload { prepared, subresource, .. } = &ops[op_idx] {
-                                    // SAFETY: the list is open and buffers/gpu_holds retain
-                                    // prepared resources through submission.
-                                    crate::detile_gpu::record(&list, prepared);
+                                let Op::GpuUpload { prepared, .. } = &ops[op_idx] else {
+                                    unreachable!("resolved GPU upload must reference a GPU upload op");
+                                };
+                                let arena = prepared.output.as_raw();
+                                let mut group = vec![(op_idx, into)];
+                                // Only combine consecutive dispatches which share the
+                                // same scratch resource. Their reservations are disjoint.
+                                while let Some(ResolvedOp::GpuUpload { op_idx: next, .. }) = pending.peek() {
+                                    let Op::GpuUpload { prepared: next_prepared, .. } = &ops[*next] else {
+                                        unreachable!("resolved GPU upload must reference a GPU upload op");
+                                    };
+                                    if next_prepared.output.as_raw() != arena {
+                                        break;
+                                    }
+                                    if let Some(ResolvedOp::GpuUpload { op_idx, into }) = pending.next() {
+                                        group.push((op_idx, into));
+                                    }
+                                }
+                                let prepared_group: Vec<&crate::detile_gpu::Prepared> = group
+                                    .iter()
+                                    .map(|(index, _)| match &ops[*index] {
+                                        Op::GpuUpload { prepared, .. } => prepared,
+                                        _ => unreachable!("group contains only GPU uploads"),
+                                    })
+                                    .collect();
+                                // SAFETY: every prepared item and its scratch reservation
+                                // remains held through this command-list submission.
+                                crate::detile_gpu::record_group(&list, &prepared_group);
+                                for ((op_idx, into), item) in group.iter().zip(&prepared_group) {
+                                    let Op::GpuUpload { subresource, .. } = &ops[*op_idx] else {
+                                        unreachable!("group contains only GPU uploads");
+                                    };
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
-                                        pResource: std::mem::transmute_copy(&seen[into].texture),
+                                        pResource: std::mem::transmute_copy(&seen[*into].texture),
                                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *subresource },
                                     };
                                     let from = D3D12_TEXTURE_COPY_LOCATION {
-                                        pResource: std::mem::transmute_copy(&prepared.output),
+                                        pResource: std::mem::transmute_copy(&item.output),
                                         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: item.footprint },
                                     };
                                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                                    // The arena can hold another mip in this list or a
-                                    // later submission; each segment starts in common.
-                                    list.ResourceBarrier(&[transition(
-                                        &prepared.output,
-                                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                        D3D12_RESOURCE_STATE_COMMON,
-                                    )]);
                                 }
+                                // All copies from this arena are queued before it
+                                // returns to COMMON for its next use.
+                                list.ResourceBarrier(&[transition(
+                                    &prepared.output,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    D3D12_RESOURCE_STATE_COMMON,
+                                )]);
                             }
                             ResolvedOp::Copy { op_idx, from: f, into: i } => {
                                 if let Op::Copy { subresources, .. } = &ops[op_idx] {
