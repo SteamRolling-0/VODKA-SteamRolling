@@ -4797,8 +4797,8 @@ const LATE_MOST: usize = 256;
 /// (address, end).
 type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 
-/// Per-landing vectors. A landing can gather thousands of ranges; retain their
-/// outer allocations on the relay thread instead of reallocating every flight.
+/// Per-landing vectors. Retain their allocations on the relay thread instead
+/// of reallocating range lists and landing state for every flight.
 #[derive(Default)]
 struct RelayLandScratch {
     back: Vec<Declared>,
@@ -4809,11 +4809,11 @@ struct RelayLandScratch {
 }
 
 impl RelayLandScratch {
-    /// Recycle the per-shadow range vectors after the hand-back has consumed them.
+    /// Recycle per-shadow range vectors after hand-back has consumed them.
     fn recycle_back(&mut self) {
         for (_, mut ranges) in self.back.drain(..) {
             ranges.clear();
-            if ranges.capacity() <= 8192 && self.back_ranges.len() < 8192 {
+            if ranges.capacity() <= 1024 && self.back_ranges.len() < 1024 {
                 self.back_ranges.push(ranges);
             }
         }
@@ -4822,13 +4822,15 @@ impl RelayLandScratch {
     /// Do not retain pathological high-water allocations across a long session.
     fn trim(&mut self) {
         const ITEMS: usize = 8192;
+        const BACK_RANGES: usize = 1024;
         if self.back.capacity() > ITEMS {
             self.back = Vec::new();
         }
-        if self.back_ranges.capacity() > ITEMS {
+        if self.back_ranges.capacity() > BACK_RANGES {
             self.back_ranges = Vec::new();
         }
-        self.back_ranges.retain(|ranges| ranges.capacity() <= ITEMS);
+        self.back_ranges
+            .retain(|ranges| ranges.capacity() <= BACK_RANGES);
         if self.landed.capacity() > ITEMS {
             self.landed = Vec::new();
         }
@@ -4839,6 +4841,27 @@ impl RelayLandScratch {
             self.copy_ranges = Vec::new();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn relay_land_scratch_bounds_retained_capacities() {
+    let mut scratch = RelayLandScratch::default();
+    scratch.back.reserve(8193);
+    scratch.landed.reserve(8193);
+    scratch.ranges.reserve(65537);
+    scratch.copy_ranges.reserve(65537);
+    scratch.back_ranges.push(Vec::with_capacity(128));
+    scratch.back_ranges.push(Vec::with_capacity(1025));
+
+    scratch.trim();
+
+    assert_eq!(scratch.back.capacity(), 0);
+    assert_eq!(scratch.landed.capacity(), 0);
+    assert_eq!(scratch.ranges.capacity(), 0);
+    assert_eq!(scratch.copy_ranges.capacity(), 0);
+    assert_eq!(scratch.back_ranges.len(), 1);
+    assert!(scratch.back_ranges[0].capacity() <= 1024);
 }
 
 thread_local! {
@@ -10040,7 +10063,8 @@ impl Host {
         let _zone = larp_tracy::zone!("relay: land flights");
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
-        let mut scratch = RELAY_LAND_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        let mut scratch = RELAY_LAND_SCRATCH
+            .with(|cell| std::mem::take(&mut *cell.borrow_mut()));
         scratch.landed.clear();
         scratch.ranges.clear();
         scratch.copy_ranges.clear();
