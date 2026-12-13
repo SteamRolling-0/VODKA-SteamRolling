@@ -1565,6 +1565,24 @@ fn relocated(
 /// The bytes detiled are counted in `count`. With `hashes`, each piece
 /// detiled is hashed ([`Detiled::hashes`]).
 #[allow(clippy::too_many_arguments)]
+/// Groups parts by their texture slice, preserving their original order
+/// within each slice. The common one-slice case avoids per-part bucket moves.
+fn group_by_slice<T>(parts: Vec<T>, slice_of: impl Fn(&T) -> u32) -> BTreeMap<u32, Vec<T>> {
+    let Some(first) = parts.first() else {
+        return BTreeMap::new();
+    };
+    let first_slice = slice_of(first);
+    if parts.iter().all(|part| slice_of(part) == first_slice) {
+        return BTreeMap::from([(first_slice, parts)]);
+    }
+    let mut grouped = BTreeMap::new();
+    for part in parts {
+        let slice = slice_of(&part);
+        grouped.entry(slice).or_insert_with(Vec::new).push(part);
+    }
+    grouped
+}
+
 fn detile(
     shape: &Shape,
     hosted: &Arc<Hosted>,
@@ -1682,22 +1700,33 @@ fn detile(
         return d;
     };
     let mut copies = Vec::with_capacity(cpu_parts.len());
-    let slices: BTreeSet<u32> = cpu_parts.iter().map(|p| p.1).collect();
-    for slice in slices {
-        // (The title's slice in the layout as it is; the one slice of a
-        // relocated one.)
-        let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
-            cpu_parts.iter().filter(|p| p.1 == slice).collect();
+    // Keep the common one-slice path allocation-light. For arrays, bucket
+    // each part once instead of scanning every CPU part again for every slice.
+    let grouped = group_by_slice(cpu_parts, |part| part.1);
+    for (slice, these) in grouped {
+        // A whole texture already has the exact layout; borrow it rather than
+        // cloning its mip table once per array slice.
+        let relocated_layout = if whole {
+            None
+        } else {
+            Some(relocated(layout, slice, offset, len, &pieces, shift))
+        };
+        let (r, in_layout): (&larp_formats::texture::Layout, u32) =
+            relocated_layout.as_ref().map_or((layout, slice), |r| (r, 0));
         let detile_parts: Vec<crate::texture::Part> = these
             .iter()
-            .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
+            .map(|&(mip, _, _, footprint, rows, _, _)| crate::texture::Part {
+                mip: mip - shift,
+                slice: in_layout,
+                footprint,
+                rows,
+            })
             .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
-        for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
+        for &(level, slice, sub, f, rows, row_bytes, _) in &these {
             d.done.push((level, slice));
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
@@ -3700,5 +3729,42 @@ mod read_pool_tests {
         // SAFETY: as above.
         unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
         assert!(next.cap >= next.len);
+    }
+}
+
+
+#[cfg(test)]
+mod slice_group_tests {
+    use super::*;
+
+    #[test]
+    fn groups_in_slice_order_and_preserves_each_slices_mip_order() {
+        let grouped = group_by_slice(
+            vec![(2, 0), (0, 3), (1, 1), (2, 1), (0, 4), (1, 2)],
+            |part| part.0,
+        );
+        assert_eq!(
+            grouped.into_iter().collect::<Vec<_>>(),
+            vec![
+                (0, vec![(0, 3), (0, 4)]),
+                (1, vec![(1, 1), (1, 2)]),
+                (2, vec![(2, 0), (2, 1)]),
+            ],
+        );
+    }
+
+    #[test]
+    fn single_slice_keeps_input_order() {
+        let parts = vec![(5, 2), (5, 0), (5, 1)];
+        assert_eq!(
+            group_by_slice(parts, |part| part.0).into_iter().collect::<Vec<_>>(),
+            vec![(5, vec![(5, 2), (5, 0), (5, 1)])],
+        );
+    }
+
+    #[test]
+    fn empty_input_has_no_groups() {
+        let parts: Vec<(u32, u32)> = Vec::new();
+        assert!(group_by_slice(parts, |part| part.0).is_empty());
     }
 }
