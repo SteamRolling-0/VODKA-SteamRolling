@@ -206,7 +206,7 @@ fn array_lod_reads_only_spatial_vgprs() {
 // descriptors. Every dword is consumed by a UAV store so the loads survive
 // DXIL emission and can be counted in the final container.
 mod scalar_buffer_load_tests {
-    use super::super::int_image_load_tests::{dxil_names, emit_program, s_mov_b32, vop1};
+    use super::super::int_image_load_tests::{dxil_names, dxil_records, emit_program, s_mov_b32, vop1, vop2};
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -256,11 +256,14 @@ mod scalar_buffer_load_tests {
             words.extend_from_slice(&s_load_dwordx4_at(12, 4, 6));
         }
         words.extend_from_slice(&s_buffer_load(op, 16, 12));
-        for k in 0..count {
-            // SMEM scalar loads write SGPR s16..s31; VOP1 reads those SGPRs here.
-            words.push(vop1(0x001, 0, 16 + u16::from(k)));
-            words.extend_from_slice(&buffer_store_dword(0, 8, 4 * u16::from(k)));
+        // Consume every loaded SGPR but emit only one UAV store, so the
+        // DXIL call count differs only by the number of raw-buffer loads.
+        words.push(vop1(0x001, 0, 16));
+        for k in 1..count {
+            words.push(vop1(0x001, 1, 16 + u16::from(k)));
+            words.push(vop2(0x25, 0, 1, 256));
         }
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
         words.push(S_ENDPGM);
 
         let mut layout = vec![
@@ -331,7 +334,20 @@ mod scalar_buffer_load_tests {
         let native = scalar_load_program(op, count, kind, heap);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR build");
         let dxil = emit_program(&native, &p);
-        dxil_names(&dxil).iter().filter(|name| name.contains("rawBufferLoad")).count()
+        let names = dxil_names(&dxil);
+        assert!(names.iter().any(|name| name.contains("rawBufferLoad")), "{names:?}");
+        assert!(names.iter().any(|name| name.contains("rawBufferStore")), "{names:?}");
+        let mut calls = 0;
+        // LLVM FUNCTION block CALL records (code 34) count each emitted call
+        // instruction, whereas VALUE_SYMTAB names are unique per intrinsic.
+        dxil_records(&dxil, |block, code, _| {
+            if block == 12 && code == 34 {
+                calls += 1;
+            }
+        });
+        // The synthetic shader has exactly one raw UAV store; all other calls
+        // are the scalar reads (including any fixed descriptor-table loads).
+        calls - 1
     }
 
     #[test]
