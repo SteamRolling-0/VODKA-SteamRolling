@@ -3569,7 +3569,7 @@ impl Shadow {
                 // Known guarded view spans go straight to guards without touching GetWriteWatch.
                 if mode == WATCHED_GUARDED {
                     if let Some((now, written)) =
-                        crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
+                        crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut *marks))
                     {
                         #[cfg(feature = "diagnostics")]
                         {
@@ -3606,7 +3606,7 @@ impl Shadow {
                         from,
                         to,
                         false,
-                        skip.then_some(&mut marks),
+                        skip.then_some(&mut *marks),
                         &mut written,
                     )?;
                     self.watched.store(1, Ordering::Relaxed);
@@ -3654,7 +3654,7 @@ impl Shadow {
 
                 marks.clear();
                 if let Some((now, written)) =
-                    crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
+                    crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut *marks))
                 {
                     self.watched.store(WATCHED_GUARDED, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
