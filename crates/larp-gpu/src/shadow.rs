@@ -890,6 +890,14 @@ fn outside_sorted(ranges: &[(usize, usize)], skip: &[(usize, usize)]) -> Vec<(us
     out
 }
 
+/// Per-thread range scratch for grouping adjacent refresh pieces. A
+/// submission can refresh many copies in succession, so retain the capacity
+/// instead of allocating a new group vector for every copy.
+thread_local! {
+    static UPDATE_GROUP_SCRATCH: std::cell::RefCell<Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -3415,7 +3423,9 @@ impl Shadow {
         let mut i = 0;
         // Reuse the per-group range list instead of allocating one Vec for
         // every adjacent-page group in this refresh.
-        let mut group = Vec::new();
+        UPDATE_GROUP_SCRATCH.with(|scratch| {
+            let mut group = scratch.borrow_mut();
+            group.clear();
         while i < pieces.len() {
             let span = pieces[i].2;
             let mut k = i + 1;
@@ -3472,8 +3482,9 @@ impl Shadow {
             bytes += group.iter().map(|&(a, b)| self.update_free(a, b)).sum::<usize>();
         }
         bytes
-    }
 
+        })
+    }
     /// [`Shadow::copy_stale`] of the pieces of one asking (in order, apart,
     /// in the gap `span`): which pages are stale is decided for all of
     /// them before any page is noted, so a page two pieces share is copied
