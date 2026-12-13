@@ -10998,6 +10998,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         thread_local! {
+            static SUBMIT_BATCH: std::cell::RefCell<Option<Batch>> = const { std::cell::RefCell::new(None) };
             static SUBMIT_LISTS: std::cell::RefCell<Vec<Option<ID3D12CommandList>>> = const { std::cell::RefCell::new(Vec::new()) };
             static SUBMIT_PRELUDE: std::cell::RefCell<Vec<PreludeWork<CardFill>>> = const { std::cell::RefCell::new(Vec::new()) };
             static SUBMIT_ENDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -11012,7 +11013,7 @@ impl Host {
         // Where each run's lists start in `lists`.
         #[cfg(feature = "diagnostics")]
         let mut firsts = (!late && timing()).then(|| Vec::with_capacity(runs.len()));
-        let mut batch = Batch::default();
+        let mut batch = SUBMIT_BATCH.with(|cell| cell.borrow_mut().take().unwrap_or_default());
         let mut prelude = SUBMIT_PRELUDE.take();
         prelude.clear();
         let mut title_tail: Option<&HostList> = None;
@@ -11509,6 +11510,8 @@ impl Host {
             };
             sendprep::sent(&sent, runs.len());
             working(was_working);
+            batch.trim();
+            SUBMIT_BATCH.with(|cell| *cell.borrow_mut() = Some(batch));
             return Some((submitted, sent));
         }
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
@@ -11726,6 +11729,8 @@ impl Host {
         drop(submitted);
         bury(this_submission);
         working(was_working);
+        batch.trim();
+        SUBMIT_BATCH.with(|cell| *cell.borrow_mut() = Some(batch));
         None
     }
 
@@ -13986,6 +13991,8 @@ struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: std::collections::HashMap<usize, usize>,
+    /// Reused write-watch ranges for `flush`'s ahead-of-refresh ask.
+    ranges: Vec<(usize, usize)>,
 }
 
 /// What a batch has gathered for one copy.
@@ -14006,6 +14013,20 @@ struct Gathered {
 }
 
 impl Batch {
+    /// Drops pathological high-water allocations but keeps useful frame-to-frame capacity.
+    fn trim(&mut self) {
+        const KEEP: usize = 8192;
+        if self.refreshes.capacity() > KEEP {
+            self.refreshes = Vec::new();
+        }
+        if self.index.capacity() > KEEP * 2 {
+            self.index = std::collections::HashMap::new();
+        }
+        if self.ranges.capacity() > KEEP {
+            self.ranges = Vec::new();
+        }
+    }
+
     /// The copy's entry, made if it has none.
     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -14142,13 +14163,14 @@ impl Batch {
         let ahead = self.refreshes.len() > 1;
         if ahead {
             let started = std::time::Instant::now();
-            let ranges: Vec<(usize, usize)> = self
-                .refreshes
-                .iter()
-                .filter(|r| r.from <= r.to && !r.shadow.unwatched())
-                .map(|r| (r.from, r.to))
-                .collect();
-            crate::watch::ask_ahead(&ranges);
+            self.ranges.clear();
+            self.ranges.extend(
+                self.refreshes
+                    .iter()
+                    .filter(|r| r.from <= r.to && !r.shadow.unwatched())
+                    .map(|r| (r.from, r.to)),
+            );
+            crate::watch::ask_ahead(&self.ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if self.refreshes.len() >= WIDE_FROM {
@@ -14204,6 +14226,27 @@ impl Batch {
             crate::watch::ask_ahead_done();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn submit_batch_reuses_normal_capacity_and_caps_pathological_capacity() {
+    let mut batch = Batch::default();
+    batch.refreshes.reserve(256);
+    batch.index.reserve(256);
+    batch.ranges.reserve(256);
+    batch.trim();
+    assert!(batch.refreshes.capacity() >= 256);
+    assert!(batch.index.capacity() >= 256);
+    assert!(batch.ranges.capacity() >= 256);
+
+    batch.refreshes.reserve(8192);
+    batch.index.reserve(16384);
+    batch.ranges.reserve(8192);
+    batch.trim();
+    assert_eq!(batch.refreshes.capacity(), 0);
+    assert_eq!(batch.index.capacity(), 0);
+    assert_eq!(batch.ranges.capacity(), 0);
 }
 
 /// Copies title memory at submission. The ranges were checked against their
