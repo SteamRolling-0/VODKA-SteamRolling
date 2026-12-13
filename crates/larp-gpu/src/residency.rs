@@ -87,7 +87,8 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     // Serialize only residency enqueues. Driver calls stay outside PAGING,
     // the lock used by queue submission and resource retirement.
     let _serial = ENQUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    let fence = match paging().fence.clone() {
+    let existing_fence = { paging().fence.clone() };
+    let fence = match existing_fence {
         Some(fence) => fence,
         None => {
             // SAFETY: a plain creation on our live device.
@@ -96,7 +97,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
                 return false;
             };
             let mut p = paging();
-            p.fence.get_or_insert_with(|| fence.clone()).clone()
+            (*p.fence.get_or_insert_with(|| fence.clone())).clone()
         }
     };
     let value = {
