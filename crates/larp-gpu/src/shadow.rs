@@ -543,6 +543,9 @@ fn join_card_ranges(ranges: &mut Vec<(usize, usize)>) {
     let mut written = 0;
     for read in 0..ranges.len() {
         let (from, to) = ranges[read];
+        if from >= to {
+            continue;
+        }
         if written > 0 && from <= ranges[written - 1].1 {
             ranges[written - 1].1 = ranges[written - 1].1.max(to);
         } else {
