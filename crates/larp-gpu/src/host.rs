@@ -4797,6 +4797,55 @@ const LATE_MOST: usize = 256;
 /// (address, end).
 type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 
+/// Per-landing vectors. A landing can gather thousands of ranges; retain their
+/// outer allocations on the relay thread instead of reallocating every flight.
+#[derive(Default)]
+struct RelayLandScratch {
+    back: Vec<Declared>,
+    back_ranges: Vec<Vec<(usize, usize)>>,
+    landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+    ranges: Vec<(usize, usize)>,
+    copy_ranges: Vec<(usize, usize, usize)>,
+}
+
+impl RelayLandScratch {
+    /// Recycle the per-shadow range vectors after the hand-back has consumed them.
+    fn recycle_back(&mut self) {
+        for (_, mut ranges) in self.back.drain(..) {
+            ranges.clear();
+            if ranges.capacity() <= 8192 && self.back_ranges.len() < 8192 {
+                self.back_ranges.push(ranges);
+            }
+        }
+    }
+
+    /// Do not retain pathological high-water allocations across a long session.
+    fn trim(&mut self) {
+        const ITEMS: usize = 8192;
+        if self.back.capacity() > ITEMS {
+            self.back = Vec::new();
+        }
+        if self.back_ranges.capacity() > ITEMS {
+            self.back_ranges = Vec::new();
+        }
+        self.back_ranges.retain(|ranges| ranges.capacity() <= ITEMS);
+        if self.landed.capacity() > ITEMS {
+            self.landed = Vec::new();
+        }
+        if self.ranges.capacity() > 65536 {
+            self.ranges = Vec::new();
+        }
+        if self.copy_ranges.capacity() > 65536 {
+            self.copy_ranges = Vec::new();
+        }
+    }
+}
+
+thread_local! {
+    static RELAY_LAND_SCRATCH: std::cell::RefCell<RelayLandScratch> =
+        std::cell::RefCell::new(RelayLandScratch::default());
+}
+
 /// Per host copy, ranges (address, end) a submission's card copies wrote
 /// from another host copy ([`refresh_late`]), and that copy: kept closed
 /// to the copy's refreshes until the submission lands, with nothing put
@@ -9991,6 +10040,10 @@ impl Host {
         let _zone = larp_tracy::zone!("relay: land flights");
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
+        let mut scratch = RELAY_LAND_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        scratch.landed.clear();
+        scratch.ranges.clear();
+        scratch.copy_ranges.clear();
         {
             let flights: Vec<&Flight> = items
                 .iter()
@@ -10021,22 +10074,30 @@ impl Host {
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
-                let mut back: Vec<Declared> = Vec::new();
+                scratch.recycle_back();
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
-                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                            Some((_, all)) => {
-                                for range in ranges {
-                                    if !all.contains(range) {
-                                        all.push(*range);
-                                    }
+                        let existing = scratch
+                            .back
+                            .iter()
+                            .position(|(s, _)| std::sync::Arc::ptr_eq(s, shadow));
+                        if let Some(i) = existing {
+                            let all = &mut scratch.back[i].1;
+                            for range in ranges {
+                                if !all.contains(range) {
+                                    all.push(*range);
                                 }
                             }
-                            None => back.push((shadow.clone(), ranges.clone())),
+                        } else {
+                            let mut all = scratch.back_ranges.pop().unwrap_or_default();
+                            all.clear();
+                            all.extend(ranges.iter().copied());
+                            scratch.back.push((shadow.clone(), all));
                         }
                     }
                 }
-                relay_hand_back(&back);
+                relay_hand_back(&scratch.back);
+                scratch.recycle_back();
                 // Only now, and flight by flight: a range another flight
                 // in the air declared too stays closed to refreshes.
                 for flight in &flights {
@@ -10049,7 +10110,6 @@ impl Host {
         }
         // In the order given: what tells the title the card is done.
         let mut last = 0;
-        let mut landed = Vec::new();
         for item in items {
             match item {
                 Late::Run(mut flight) => {
@@ -10063,7 +10123,7 @@ impl Host {
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
-                    landed.push((flight.lists, flight.order));
+                    scratch.landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
                 Late::Signal(fence, value) => crate::fence::set(fence.as_this(), value),
@@ -10087,9 +10147,11 @@ impl Host {
                 in_hand,
                 ..
             } = &mut *line;
-            if !landed.is_empty() {
+            if !scratch.landed.is_empty() {
                 let at = std::time::Instant::now();
-                kept.extend(landed.into_iter().map(|(lists, order)| (at, lists, order)));
+                for (lists, order) in scratch.landed.drain(..) {
+                    kept.push((at, lists, order));
+                }
                 let waiting: usize = kept.iter().map(|(_, lists, _)| lists.len()).sum();
                 LAND_STATS[0].fetch_max(waiting as u64, Ordering::Relaxed);
             }
@@ -10098,26 +10160,26 @@ impl Host {
             written.clear();
             by_copy.clear();
             *lists = 0;
-            let mut ranges = Vec::new();
-            let mut copy_ranges = Vec::new();
+            scratch.ranges.clear();
+            scratch.copy_ranges.clear();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
                     for (shadow, r) in &flight.back {
                         let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.extend(r.iter().copied());
-                        copy_ranges.extend(r.iter().map(|&(a, b)| (owner, a, b)));
+                        scratch.ranges.extend(r.iter().copied());
+                        scratch.copy_ranges.extend(r.iter().map(|&(a, b)| (owner, a, b)));
                     }
-                    ranges.extend(flight.backs.iter().copied());
-                    copy_ranges.extend(flight.backs.iter().map(|&(a, b)| (0, a, b)));
+                    scratch.ranges.extend(flight.backs.iter().copied());
+                    scratch.copy_ranges.extend(flight.backs.iter().map(|&(a, b)| (0, a, b)));
                     for (owner, a, b) in closed_in_line(&flight.closed) {
-                        ranges.push((a, b));
-                        copy_ranges.push((owner, a, b));
+                        scratch.ranges.push((a, b));
+                        scratch.copy_ranges.push((owner, a, b));
                     }
                 }
             }
-            join_ranges(written, ranges);
-            join_copy_ranges(by_copy, copy_ranges);
+            join_ranges(written, scratch.ranges.drain(..));
+            join_copy_ranges(by_copy, scratch.copy_ranges.drain(..));
             in_air_changed(written, by_copy);
             *settling = false;
             // What queues hold is looked at by the helper thread (it takes
@@ -10136,6 +10198,9 @@ impl Host {
         if last > 0 {
             bury(last);
         }
+        scratch.recycle_back();
+        scratch.trim();
+        RELAY_LAND_SCRATCH.with(|cell| *cell.borrow_mut() = scratch);
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
