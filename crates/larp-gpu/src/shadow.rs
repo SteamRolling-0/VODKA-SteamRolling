@@ -7074,4 +7074,23 @@ mod card_dirty_join_tests {
         assert_eq!(ranges, vec![(8, 24), (32, 36), (40, 48)]);
         assert!(ranges.capacity() >= capacity);
     }
+
+
+    #[test]
+    fn card_dirty_join_matches_reference_for_small_interval_sets() {
+        use super::joined;
+        let intervals: Vec<_> = (0..=4)
+            .flat_map(|a| (0..=4).map(move |b| (a, b)))
+            .collect();
+        for &a in &intervals {
+            for &b in &intervals {
+                for &c in &intervals {
+                    let mut input = vec![a, b, c];
+                    let expected = joined(input.iter().copied().filter(|r| r.0 < r.1).collect());
+                    join_card_ranges(&mut input);
+                    assert_eq!(input, expected, "input intervals: {a:?}, {b:?}, {c:?}");
+                }
+            }
+        }
+    }
 }
