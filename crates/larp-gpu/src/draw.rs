@@ -364,6 +364,73 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+/// The exact raw-address write path is opt-in until its workload behaviour
+/// has been validated in-game. Unset keeps the established conservative path.
+fn precise_memory_writes_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let value = std::env::var("LARP_PRECISE_MEMORY_WRITES").ok();
+        let enabled = parse_precise_memory_writes(value.as_deref());
+        tracing::info!(
+            enabled,
+            "perf: precise static raw-address write ranges (LARP_PRECISE_MEMORY_WRITES, default off)"
+        );
+        enabled
+    })
+}
+
+fn parse_precise_memory_writes(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+/// Sorts and coalesces absolute write spans in place.
+fn merge_write_ranges(ranges: &mut Vec<(u64, u64)>) {
+    ranges.sort_unstable_by_key(|range| range.0);
+    let mut merged = 0;
+    for i in 0..ranges.len() {
+        let (start, end) = ranges[i];
+        if start >= end {
+            continue;
+        }
+        if merged > 0 && start <= ranges[merged - 1].1 {
+            ranges[merged - 1].1 = ranges[merged - 1].1.max(end);
+        } else {
+            ranges[merged] = (start, end);
+            merged += 1;
+        }
+    }
+    ranges.truncate(merged);
+}
+
+#[cfg(test)]
+mod exact_write_range_tests {
+    use super::{merge_write_ranges, parse_precise_memory_writes};
+
+    #[test]
+    fn merges_overlapping_and_adjacent_write_spans() {
+        let mut ranges = vec![(30, 40), (10, 20), (18, 25), (25, 28), (80, 90)];
+        merge_write_ranges(&mut ranges);
+        assert_eq!(ranges, vec![(10, 28), (30, 40), (80, 90)]);
+    }
+
+    #[test]
+    fn precise_write_path_requires_explicit_opt_in() {
+        assert!(!parse_precise_memory_writes(None));
+        assert!(!parse_precise_memory_writes(Some("0")));
+        assert!(!parse_precise_memory_writes(Some("off")));
+        assert!(!parse_precise_memory_writes(Some("invalid")));
+        assert!(parse_precise_memory_writes(Some("1")));
+        assert!(parse_precise_memory_writes(Some("on")));
+        assert!(parse_precise_memory_writes(Some("true")));
+        assert!(parse_precise_memory_writes(Some(" YES ")));
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -910,6 +977,8 @@ struct Scratch {
     /// constants.
     addresses: Vec<u64>,
     constants: Vec<u32>,
+    /// [`State::memory_ready`]: merged exact raw-address write spans.
+    write_ranges: Vec<(u64, u64)>,
     /// [`State::set_targets`]: the host's render target views.
     rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
     // Allocate on first use. Each stage can then borrow the rest of State
@@ -1045,12 +1114,13 @@ impl SingleSlots {
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, tables } = self;
+        let Scratch { values, made, addresses, constants, rtvs, tables, write_ranges } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
         constants.reuse();
         rtvs.reuse();
+        write_ranges.reuse();
         if let Some(tables) = tables {
             tables.words.reuse();
             tables.starts.reuse();
@@ -3825,6 +3895,8 @@ impl State {
         list: &HostList,
         compute: bool,
         writes: bool,
+        shader: &larp_shader::emit::HostShader,
+        precise_allowed: bool,
     ) -> Option<crate::memory::Ready> {
         let heap = match self.heaps[0] {
             0 => None,
@@ -3832,18 +3904,92 @@ impl State {
         }?;
         let mut addresses = std::mem::take(&mut self.scratch.addresses);
         let mut constants = std::mem::take(&mut self.scratch.constants);
+        let mut write_ranges = std::mem::take(&mut self.scratch.write_ranges);
         addresses.clear();
         constants.clear();
-        for root in self.roots_ref(compute) {
+        write_ranges.clear();
+        let roots = if compute { &self.compute } else { &self.graphics };
+        for root in roots {
             match root {
                 Root::View(address, _) => addresses.push(*address),
                 Root::Constants(values) => constants.extend_from_slice(values),
                 _ => {}
             }
         }
-        let ready = crate::memory::ready(list, heap, &addresses, &constants, writes);
+
+        // Narrow only when every raw-address store is static, has a known
+        // conservative width, and resolves to a bound root descriptor.
+        // Any dynamic, unknown, replaced, or non-root address keeps the broad path.
+        let mut precise = writes
+            && precise_allowed
+            && precise_memory_writes_enabled()
+            && shader.memory_writes_complete;
+        if precise {
+            for write in &shader.memory_writes {
+                let Some(slot) = write.slot else {
+                    precise = false;
+                    break;
+                };
+                if write.dynamic
+                    || write.bytes == 0
+                    || write.offset > i32::MAX as u32
+                {
+                    precise = false;
+                    break;
+                }
+                let Some(Root::View(base, size)) = roots.get(usize::from(slot)) else {
+                    precise = false;
+                    break;
+                };
+                let offset = u64::from(write.offset);
+                let len = u64::from(write.bytes);
+                if *base == 0
+                    || (*size != 0 && offset.checked_add(len).is_none_or(|end| end > *size))
+                {
+                    precise = false;
+                    break;
+                }
+                let Some(start) = base.checked_add(offset) else {
+                    precise = false;
+                    break;
+                };
+                let Some(end) = start.checked_add(len) else {
+                    precise = false;
+                    break;
+                };
+                write_ranges.push((start, end));
+            }
+        }
+        if precise {
+            merge_write_ranges(&mut write_ranges);
+            if !write_ranges.is_empty() {
+                static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !REPORTED.swap(true, Ordering::Relaxed) {
+                    let bytes = write_ranges.iter().fold(0u64, |total, (start, end)| {
+                        total.saturating_add(end.saturating_sub(*start))
+                    });
+                    tracing::info!(
+                        ranges = write_ranges.len(),
+                        bytes,
+                        "perf: precise raw-address write ranges active"
+                    );
+                }
+            }
+        } else {
+            write_ranges.clear();
+        }
+        let precise_ranges = precise.then_some(write_ranges.as_slice());
+        let ready = crate::memory::ready(
+            list,
+            heap,
+            &addresses,
+            &constants,
+            writes,
+            precise_ranges,
+        );
         self.scratch.addresses = addresses;
         self.scratch.constants = constants;
+        self.scratch.write_ranges = write_ranges;
         ready
     }
 
@@ -4244,8 +4390,8 @@ impl State {
                 // A shader that stores only through its views declares no copy of title memory
                 // by address written (every one was, each list: GBs a frame compared on the
                 // CPU).
-                let writes = writes && t.stores_by_address;
-                let Some(ready) = self.memory_ready(list, compute, writes) else {
+                let memory_writes = writes && t.stores_by_address;
+                let Some(ready) = self.memory_ready(list, compute, memory_writes, &t.host, !t.replaced) else {
                     self.scratch.made = made;
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
                     return false;

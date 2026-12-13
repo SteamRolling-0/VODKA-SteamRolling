@@ -742,7 +742,26 @@ fn store_flags(program: &larp_shader::NativeProgram) -> (bool, bool, bool) {
                     stores = true;
                 }
             }
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
+            // s_buffer_* accesses use a descriptor and are covered by view
+            // tracking. Only scalar-address SMEM operations belong to the
+            // title-memory-by-address copyback path.
+            Encoding::Smem => match name {
+                Some(n) if n.starts_with("s_buffer_") => {
+                    if n.contains("store") || n.contains("atomic") {
+                        stores = true;
+                    }
+                }
+                Some(n) if n.contains("store") || n.contains("atomic") => {
+                    stores = true;
+                    by_address = true;
+                }
+                None => {
+                    stores = true;
+                    by_address = true;
+                }
+                _ => {}
+            },
+            Encoding::Flat | Encoding::Global => {
                 if name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
                     stores = true;
                     by_address = true;
@@ -1400,7 +1419,7 @@ mod shed_tests {
 
     // Ported from DarlingLucia 03ad2d8 (LARP_SHED_DXIL).
     fn host_shader(dxil: Vec<u8>) -> larp_shader::emit::HostShader {
-        larp_shader::emit::HostShader { stage: larp_shader::HwStage::Ps, dxil, user_data: Vec::new(), samplers: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), root_indexed_views: Vec::new(), half_views: Vec::new(), half_accesses: 0, lds_meetings: [0; 2], constant_reads: Vec::new(), slot_views: Vec::new() }
+        larp_shader::emit::HostShader { stage: larp_shader::HwStage::Ps, dxil, user_data: Vec::new(), samplers: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), memory_writes: Vec::new(), memory_writes_complete: false, root_indexed_views: Vec::new(), half_views: Vec::new(), half_accesses: 0, lds_meetings: [0; 2], constant_reads: Vec::new(), slot_views: Vec::new() }
     }
     fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
         let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, dxil: Mutex::new(None), plan: OnceLock::new() };
