@@ -13057,7 +13057,20 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        self.deferred()
+        let mut deferred = self.deferred();
+
+        // Consecutive declarations of the same range need only one step.
+        // Do not deduplicate across another operation: submission order matters.
+        if let Some(Step::GpuWrite(previous, previous_address, previous_len)) =
+            deferred.copies.last()
+            && std::sync::Arc::ptr_eq(previous, shadow)
+            && *previous_address == address
+            && *previous_len == len
+        {
+            return;
+        }
+
+        deferred
             .copies
             .push(Step::GpuWrite(shadow.clone(), address, len));
     }
