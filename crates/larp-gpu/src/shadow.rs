@@ -3906,7 +3906,7 @@ impl Shadow {
     /// [`Shadow::copy_back_with`] puts them; the CPU's side takes the
     /// stretch from the first to the last of them merged (the title's
     /// bytes as read between them) and sends it up before the next
-    /// submission. `title` is scratch memory.
+    /// submission. `title`, `runs` and `failed` are scratch memory.
     /// Returns the bytes written to title memory.
     pub(crate) fn card_merge(
         &self,
