@@ -1878,17 +1878,22 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// The runs of bytes where `now` differs from `was` (of one length), as
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
-/// Appends changed runs into reusable scratch storage, preserving the exact
-/// run boundaries and the eight-byte equality fast path.
+/// Appends changed runs into reusable scratch storage, skipping equal
+/// 32-byte chunks with the same fixed-size SIMD comparison as
+/// first_difference. Byte-wise scans preserve exact run boundaries.
 fn changed_runs_into(now: &[u8], was: &[u8], runs: &mut Vec<(usize, usize)>) {
     runs.clear();
     let n = now.len().min(was.len());
     let mut i = 0;
     while i < n {
-        // Equal bytes, eight at a time while they last.
-        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
-            i += 8;
-        }
+        let (a_chunks, _) = now[i..n].as_chunks::<DIFF_CHUNK>();
+        let (b_chunks, _) = was[i..n].as_chunks::<DIFF_CHUNK>();
+        let equal_chunks = a_chunks
+            .iter()
+            .zip(b_chunks)
+            .position(|(a, b)| a != b)
+            .unwrap_or(a_chunks.len());
+        i += equal_chunks * DIFF_CHUNK;
         while i < n && now[i] == was[i] {
             i += 1;
         }
@@ -1901,6 +1906,57 @@ fn changed_runs_into(now: &[u8], was: &[u8], runs: &mut Vec<(usize, usize)>) {
         }
         runs.push((first, i - first));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn changed_runs_into_matches_exact_bytewise_runs() {
+    fn reference(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+        let mut runs = Vec::new();
+        let n = now.len().min(was.len());
+        let mut i = 0;
+        while i < n {
+            while i < n && now[i] == was[i] {
+                i += 1;
+            }
+            if i == n {
+                break;
+            }
+            let first = i;
+            while i < n && now[i] != was[i] {
+                i += 1;
+            }
+            runs.push((first, i - first));
+        }
+        runs
+    }
+
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    for len in 0..=257 {
+        let mut was = vec![0u8; len];
+        let mut now = vec![0u8; len];
+        for i in 0..len {
+            seed ^= seed << 7;
+            seed ^= seed >> 9;
+            seed ^= seed << 8;
+            was[i] = (seed >> 24) as u8;
+            now[i] = if seed & 7 == 0 { was[i] ^ ((seed >> 40) as u8 | 1) } else { was[i] };
+        }
+        let expected = reference(&now, &was);
+        let mut actual = vec![(usize::MAX, usize::MAX)];
+        changed_runs_into(&now, &was, &mut actual);
+        assert_eq!(actual, expected, "length {len}");
+    }
+
+    // A run spanning multiple SIMD chunks and one-byte runs at both ends.
+    let was = [0u8; 100];
+    let mut now = was;
+    now[0] = 1;
+    now[30..67].fill(2);
+    now[99] = 3;
+    let mut actual = Vec::new();
+    changed_runs_into(&now, &was, &mut actual);
+    assert_eq!(actual, [(0, 1), (30, 37), (99, 1)]);
 }
 
 /// Host copies alive (also those only a list, a descriptor pass or a
