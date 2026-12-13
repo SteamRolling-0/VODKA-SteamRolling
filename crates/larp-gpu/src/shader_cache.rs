@@ -757,6 +757,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn raw_memory_write_metadata_survives_cache_round_trip() {
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: vec![1, 2, 3, 4],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            memory_writes: vec![
+                MemoryWrite {
+                    site: (2, 5),
+                    slot: Some(17),
+                    offset: 0x1234,
+                    dynamic: false,
+                    bytes: 16,
+                },
+                MemoryWrite {
+                    site: (3, 7),
+                    slot: None,
+                    offset: 8,
+                    dynamic: true,
+                    bytes: 4,
+                },
+            ],
+            memory_writes_complete: true,
+        };
+        let encoded = encode(&shader);
+        assert_eq!(decode(&encoded), Some(shader.clone()));
+
+        let mut incomplete = shader;
+        incomplete.memory_writes_complete = false;
+        assert_eq!(decode(&encode(&incomplete)), Some(incomplete));
+    }
+
+    #[test]
     fn only_a_stripped_program_gets_a_key_of_its_own() {
         let none = Strips::default();
         // Nothing left out: the key part is the rules' own, as before the strips existed.
