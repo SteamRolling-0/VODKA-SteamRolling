@@ -366,6 +366,19 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 
 /// The exact raw-address write path is opt-in until its workload behaviour
 /// has been validated in-game. Unset keeps the established conservative path.
+fn precise_root_uav_writes_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let value = std::env::var("LARP_PRECISE_ROOT_UAV_WRITES").ok();
+        let enabled = parse_precise_memory_writes(value.as_deref());
+        tracing::info!(
+            enabled,
+            "perf: precise root UAV write slots (LARP_PRECISE_ROOT_UAV_WRITES, default off)"
+        );
+        enabled
+    })
+}
+
 fn precise_memory_writes_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -4582,7 +4595,23 @@ impl State {
                 };
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::clear();
-                if !self.root_uav(list, address, param, compute, writes) {
+                let precise_root_writes = precise_root_uav_writes_enabled()
+                    && !t.replaced
+                    && t.host.root_uav_writes_complete;
+                let root_writes =
+                    writes && (!precise_root_writes || t.host.root_uav_writes.contains(&slot));
+                if precise_root_writes {
+                    static REPORTED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !REPORTED.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            total_slots = stage.root_uavs.len(),
+                            written_slots = t.host.root_uav_writes.len(),
+                            "perf: precise root UAV write slots active"
+                        );
+                    }
+                }
+                if !self.root_uav(list, address, param, compute, root_writes) {
                     return false;
                 }
                 #[cfg(feature = "diagnostics")]
