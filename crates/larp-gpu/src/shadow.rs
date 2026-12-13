@@ -2977,7 +2977,17 @@ impl Shadow {
     /// and puts the title's bytes into the copy and the snapshot: the two
     /// never see each other half done. `now` and `title` are scratch
     /// memory. Returns the bytes written to title memory.
-    pub(crate) fn relay_merge(&self, at: usize, n: usize, now: &mut Vec<u8>, title: &mut Vec<u8>) -> usize {
+    pub(crate) fn relay_merge(
+        &self,
+        at: usize,
+        n: usize,
+        now: &mut Vec<u8>,
+        title: &mut Vec<u8>,
+        runs: &mut Vec<(usize, usize)>,
+        failed: &mut Vec<(usize, usize)>,
+    ) -> usize {
+        runs.clear();
+        failed.clear();
         let start = self.start as usize;
         if self.card.is_some() || self.owned || n == 0 || at + n > self.len as usize {
             return 0;
@@ -3020,13 +3030,11 @@ impl Shadow {
             race(5, || format!("copy {id}: merge of {:#x}+{n:#x} left, title memory not there", start + at));
             return 0;
         }
-        let mut runs = Vec::new();
-        merge_piece(now, held, title, 0, &mut runs);
+        merge_piece(now, held, title, 0, runs);
         // The snapshot takes the card's bytes only where they reached title
         // memory ([`take_stored`]), as it does not where it could not be read.
-        let mut failed = Vec::new();
-        let stored = store_runs(start + at, title, &runs, &mut failed);
-        take_stored(held, now, 0, &failed);
+        let stored = store_runs(start + at, title, runs, failed);
+        take_stored(held, now, 0, failed);
         stored
     }
 
