@@ -270,6 +270,8 @@ pub(crate) mod flags {
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    pub const LOW_PRECISION_PRESENT: u64 = 1 << 5;
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -865,6 +867,12 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    /// A native DXIL half, declaring native low-precision support in the container metadata.
+    pub fn half(&mut self) -> Ty {
+        self.flags |= flags::NATIVE_LOW_PRECISION | flags::LOW_PRECISION_PRESENT;
+        self.m.half()
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
@@ -891,6 +899,10 @@ impl Shader {
                 (flags::ROVS, used.rovs),
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
+                (
+                    flags::NATIVE_LOW_PRECISION | flags::LOW_PRECISION_PRESENT,
+                    used.native_low_precision,
+                ),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
@@ -1246,6 +1258,9 @@ impl Shader {
         }
         if self.flags & flags::INT64 != 0 {
             features |= 0x8000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
