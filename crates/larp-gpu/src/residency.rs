@@ -19,7 +19,7 @@ struct Pending {
 }
 
 struct Paging {
-    /// One fence for every enqueue. D3D12 guarantees EnqueueMakeResident
+    /// One shared fence for every enqueue. D3D12 guarantees EnqueueMakeResident
     /// signals calls in order, so a wait for the newest value covers all
     /// earlier residency requests.
     fence: Option<ID3D12Fence>,
@@ -175,8 +175,8 @@ fn gate(queue: &ID3D12CommandQueue) {
         // SAFETY: our queue and the shared fence of our device.
         match unsafe { queue.Wait(&fence, value) } {
             Ok(()) => {
-                if let Some((_, waited)) = p.waited.iter_mut().find(|(queue_key, _)| *queue_key == key) {
-                    *waited = value;
+                if let Some(index) = p.waited.iter().position(|(queue_key, _)| *queue_key == key) {
+                    p.waited[index].1 = value;
                 } else {
                     p.waited.push((key, value));
                 }
