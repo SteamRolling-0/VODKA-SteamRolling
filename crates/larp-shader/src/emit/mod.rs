@@ -316,6 +316,10 @@ pub struct HostShader {
     /// only when every store is provable and resolves to a root descriptor.
     pub memory_writes: Vec<crate::resource::MemoryWrite>,
     pub memory_writes_complete: bool,
+    /// Root descriptor slots with a buffer store or atomic operation.
+    pub root_uav_writes: Vec<u8>,
+    /// False if a possible descriptor store could not be classified safely.
+    pub root_uav_writes_complete: bool,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
     /// Table descriptors (root parameter, dword in the table), in order,
@@ -472,6 +476,8 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         root_uavs: Vec::new(),
         memory_writes: Vec::new(),
         memory_writes_complete: true,
+        root_uav_writes: Vec::new(),
+        root_uav_writes_complete: true,
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
         half_accesses: 0,
@@ -1500,6 +1506,8 @@ fn emit_program(
         root_uavs: l.root_uavs,
         memory_writes: res.memory_writes.clone(),
         memory_writes_complete: res.memory_writes_complete,
+        root_uav_writes: res.root_uav_writes.clone(),
+        root_uav_writes_complete: res.root_uav_writes_complete,
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
         half_accesses: l.half_accesses,
