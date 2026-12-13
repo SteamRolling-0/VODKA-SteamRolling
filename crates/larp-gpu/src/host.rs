@@ -6933,8 +6933,16 @@ fn relay_hand_back(back: &[Declared]) {
             crate::copystat::compared(*from, to - from, written);
             let _ = (from, to);
         }
-        // Keep capacity, but release the retained shadow references promptly.
+        // Keep ordinary working capacity, but do not let one unusually
+        // large landing pin substantial scratch memory for the relay's life.
         work.clear();
+        spans.clear();
+        if work.capacity() > 4096 { *work = Vec::new(); }
+        if spans.capacity() > 4096 { *spans = Vec::new(); }
+        if now.capacity() > (4 << 20) { *now = Vec::new(); }
+        if title.capacity() > (4 << 20) { *title = Vec::new(); }
+        if runs.capacity() > 16384 { *runs = Vec::new(); }
+        if failed.capacity() > 16384 { *failed = Vec::new(); }
     });
 }
 
