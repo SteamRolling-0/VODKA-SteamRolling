@@ -298,6 +298,13 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// Ranges released by one copy-back; reused on the relay thread rather
+    /// than allocating a vector and hash table for every landed shadow.
+    static COPY_BACK_FREE_SCRATCH: std::cell::RefCell<Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
 /// bytes; the waits for the card the fetches added and their microseconds.
@@ -756,9 +763,10 @@ impl Flights {
     }
 
     /// One submission that declared `ranges` (each once) is copied back:
-    /// the ranges no other submission still holds.
-    fn done(&mut self, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
-        let mut free = Vec::new();
+    /// the ranges no other submission still holds. Reuses the caller's output
+    /// so relay landings do not allocate a fresh vector for every copy.
+    fn done_into(&mut self, ranges: &[(usize, usize)], free: &mut Vec<(usize, usize)>) {
+        free.clear();
         for range in ranges {
             match self.0.get_mut(range) {
                 Some(f) => {
@@ -772,9 +780,19 @@ impl Flights {
                 None => free.push(*range),
             }
         }
-        free
     }
+
 }
+/// Removes exactly released ranges while reusing their sorted lookup buffer.
+fn retain_pending_after_release(
+    pending: &mut Pending,
+    free: &mut Vec<(usize, usize)>,
+) {
+    free.sort_unstable();
+    free.dedup();
+    pending.retain(|r| free.binary_search(r).is_err());
+}
+
 
 /// The merge of what the card wrote in a stretch of a copy. `now` is what
 /// the card's memory holds there, read once; `was` is the copy's reference
@@ -3201,9 +3219,19 @@ impl Shadow {
     /// last submission that declared it is ([`Flights`]).
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
-        let free: std::collections::HashSet<(usize, usize)> = free.into_iter().collect();
-        pending.retain(|r| !free.contains(r));
+        COPY_BACK_FREE_SCRATCH.with(|cell| {
+            let mut free = cell.borrow_mut();
+            self.flights
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .done_into(ranges, &mut free);
+            // The released range list is already needed for this filter;
+            // sort it in place rather than allocating a temporary HashSet.
+            retain_pending_after_release(&mut pending, &mut free);
+            if free.capacity() > 8192 {
+                *free = Vec::new();
+            }
+        });
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -3225,6 +3253,7 @@ impl Shadow {
             give_back(bytes);
         }
     }
+
 
     /// Whether `range` (address, end) is among the ranges shaders may be
     /// writing ([`Shadow::writing`], [`Shadow::closing`]) not yet done.
@@ -7212,5 +7241,68 @@ mod merge_under_writes_scratch_tests {
         changed_runs_into(&now, &now, &mut runs);
         assert!(runs.is_empty());
         assert!(runs.capacity() >= capacity);
+    }
+}
+
+#[cfg(test)]
+mod flight_release_scratch_tests {
+    use super::Flights;
+
+    #[test]
+    fn done_into_reuses_output_and_preserves_shared_flight_lifetimes() {
+        let mut flights = Flights::default();
+        let a = (0x1000, 0x1100);
+        let b = (0x2000, 0x2100);
+        flights.declare(a, 1);
+        flights.declare(a, 2);
+        flights.declare(b, 1);
+
+        let mut free = vec![(0xdead, 0xbeef)];
+        flights.done_into(&[a, b], &mut free);
+        assert_eq!(free, vec![b]);
+        let capacity = free.capacity();
+
+        flights.done_into(&[a], &mut free);
+        assert_eq!(free, vec![a]);
+        assert!(free.capacity() >= capacity);
+    }
+
+    #[test]
+    fn done_into_releases_untracked_ranges_and_clears_stale_output() {
+        let mut flights = Flights::default();
+        let mut free = vec![(1, 2), (3, 4)];
+        flights.done_into(&[(0x3000, 0x3100)], &mut free);
+        assert_eq!(free, vec![(0x3000, 0x3100)]);
+
+        flights.declare((0x4000, 0x4100), 7);
+        flights.done_into(&[(0x4000, 0x4100)], &mut free);
+        assert_eq!(free, vec![(0x4000, 0x4100)]);
+    }
+}
+
+#[cfg(test)]
+mod released_range_filter_tests {
+    use super::{Pending, retain_pending_after_release};
+
+    #[test]
+    fn released_ranges_are_sorted_deduplicated_and_removed_exactly() {
+        let a = (0x1000, 0x1100);
+        let b = (0x2000, 0x2100);
+        let c = (0x3000, 0x3100);
+        let d = (0x4000, 0x4100);
+        let mut pending = Pending::default();
+        for range in [a, b, c, d, (0x3000, 0x3200)] {
+            pending.push(range);
+        }
+        let mut free = vec![c, a, c];
+        let capacity = free.capacity();
+
+        retain_pending_after_release(&mut pending, &mut free);
+
+        assert_eq!(pending.list, vec![b, d, (0x3000, 0x3200)]);
+        assert!(!pending.contains(&a));
+        assert!(pending.contains(&b));
+        assert_eq!(free, vec![a, c]);
+        assert!(free.capacity() >= capacity);
     }
 }
