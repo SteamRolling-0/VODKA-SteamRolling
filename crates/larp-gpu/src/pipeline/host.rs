@@ -607,6 +607,8 @@ pub(crate) struct TablePlan {
     /// The entries it names, a bit each (entry k: bit k % 64 of word
     /// k / 64): what a bind tests a list's owed entries against.
     pub(crate) named_bits: Vec<u64>,
+    /// Exact table entries written by this stage; None means broad fallback.
+    pub(crate) write_bits: Option<Vec<u64>>,
     /// The views it picks by a root constant (`root_indexed_views`).
     pub(crate) indexed: Vec<larp_shader::resource::RootIndexedView>,
     /// The entries the shader moves halves through (`half_views`), in order,
@@ -624,6 +626,38 @@ pub(crate) struct TablePlan {
     /// computed ones. Diagnostics builds.
     #[cfg(feature = "diagnostics")]
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
+}
+
+
+/// The entries in one root table that can be written. None preserves the
+/// broad fallback for this table when analysis is incomplete or dynamic.
+fn table_uav_write_bits(
+    slot: u8,
+    used: &[larp_shader::UsedResource],
+    writes: &[larp_shader::resource::TableUavWrite],
+    complete: bool,
+    entries: usize,
+) -> Option<Vec<u64>> {
+    if !complete {
+        return None;
+    }
+    let mut bits = vec![0u64; entries.div_ceil(64)];
+    for write in writes.iter().filter(|write| write.slot == slot) {
+        if write.entry == larp_shader::resource::ALL_TABLE_UAV_ENTRIES {
+            return None;
+        }
+        let index = write.entry as usize;
+        if index >= entries
+            || !used.iter().any(|u| {
+                u.kind == larp_shader::ResourceType::Uav
+                    && u.table_offset_dwords / 8 == write.entry
+            })
+        {
+            return None;
+        }
+        bits[index / 64] |= 1 << (index % 64);
+    }
+    Some(bits)
 }
 
 impl Plan {
@@ -673,11 +707,19 @@ impl Plan {
                 let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
                 halves.sort_unstable();
                 halves.dedup();
+                let write_bits = table_uav_write_bits(
+                    slot,
+                    &used,
+                    &host.table_uav_writes,
+                    host.table_uav_writes_complete && !t.replaced,
+                    named.len(),
+                );
                 TablePlan {
                     slot,
                     used,
                     named,
                     named_bits,
+                    write_bits,
                     indexed: host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect(),
                     halves,
                     half_dwords,
