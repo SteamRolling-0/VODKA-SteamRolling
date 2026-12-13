@@ -1859,12 +1859,6 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// The runs of bytes where `now` differs from `was` (of one length), as
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
-fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
-    let mut runs = Vec::new();
-    changed_runs_into(now, was, &mut runs);
-    runs
-}
-
 /// Appends changed runs into reusable scratch storage, preserving the exact
 /// run boundaries and the eight-byte equality fast path.
 fn changed_runs_into(now: &[u8], was: &[u8], runs: &mut Vec<(usize, usize)>) {
