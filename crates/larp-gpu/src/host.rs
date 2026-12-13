@@ -6871,45 +6871,79 @@ fn relay_worker() {
 /// in the PC's memory goes into title memory. As [`hand_back`], each byte
 /// once, the pieces that differ found on several threads; but the merge is
 /// `Shadow::relay_merge`, which does not write the copy, and the ranges
+/// Scratch retained by the relay thread between shader-write landings.
+/// The vectors are cleared before reuse; `work` is cleared before returning
+/// so its `Arc<Shadow>` references do not extend a copy's lifetime.
+#[derive(Default)]
+struct RelayHandBackScratch {
+    work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    spans: Vec<(usize, usize)>,
+    now: Vec<u8>,
+    title: Vec<u8>,
+    runs: Vec<(usize, usize)>,
+    failed: Vec<(usize, usize)>,
+}
+
+thread_local! {
+    static RELAY_HAND_BACK_SCRATCH: std::cell::RefCell<RelayHandBackScratch> =
+        std::cell::RefCell::new(RelayHandBackScratch::default());
+}
+
+/// `late`: what shaders wrote to the declared ranges `back` of copies
+/// in the PC's memory goes into title memory. As [`hand_back`], each byte
+/// once, the pieces that differ found on several threads; but the merge is
+/// `Shadow::relay_merge`, which does not write the copy, and the ranges
 /// are not done with here (each flight's are, afterwards).
 fn relay_hand_back(back: &[Declared]) {
     let _zone = larp_tracy::zone!("relay: hand back what shaders wrote");
-    let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-    for (shadow, declared) in back {
-        if shadow.carded() {
-            continue;
+    RELAY_HAND_BACK_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let RelayHandBackScratch { work, spans, now, title, runs, failed } = &mut *scratch;
+        work.clear();
+        for (shadow, declared) in back {
+            if shadow.carded() {
+                continue;
+            }
+            spans.clear();
+            join_ranges(spans, declared.iter().copied());
+            for &(from, to) in spans.iter() {
+                shadow.relay_compared(from, to - from);
+            }
+            work.extend(spans.iter().map(|&(from, to)| (shadow.clone(), from, to)));
         }
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-        join_ranges(&mut spans, declared.iter().copied());
-        for &(from, to) in &spans {
-            shadow.relay_compared(from, to - from);
+        if work.is_empty() {
+            return;
         }
-        work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
-    }
-    if work.is_empty() {
-        return;
-    }
-    #[cfg(feature = "diagnostics")]
-    let scanning = std::time::Instant::now();
-    // Looked through without a lock: a piece that changes meanwhile (a
-    // later flight writing, the title's bytes going in) is found now or by
-    // that flight's landing, and the merge looks again under the lock.
-    let found = crate::shadow::find_all(&work);
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
-    // Reuse changed-run and failed-store buffers across every differing
-    // range in this landing; a fresh pair per range churned the allocator.
-    let (mut now, mut title, mut runs, mut failed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for ((shadow, from, to), found) in work.iter().zip(found) {
-        let mut written = 0;
-        for (at, n) in found {
-            written += shadow.relay_merge(at, n, &mut now, &mut title, &mut runs, &mut failed);
-        }
-        COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
-        crate::copystat::compared(*from, to - from, written);
-        let _ = (from, to);
-    }
+        let scanning = std::time::Instant::now();
+        // Looked through without a lock: a piece that changes meanwhile (a
+        // later flight writing, the title's bytes going in) is found now or by
+        // that flight's landing, and the merge looks again under the lock.
+        let found = crate::shadow::find_all(work);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
+        // Reuse merge buffers across every differing range in this landing.
+        for ((shadow, from, to), found) in work.iter().zip(found) {
+            let mut written = 0;
+            for (at, n) in found {
+                written += shadow.relay_merge(at, n, now, title, runs, failed);
+            }
+            COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::compared(*from, to - from, written);
+            let _ = (from, to);
+        }
+        // Keep ordinary working capacity, but do not let one unusually
+        // large landing pin substantial scratch memory for the relay's life.
+        work.clear();
+        spans.clear();
+        if work.capacity() > 4096 { *work = Vec::new(); }
+        if spans.capacity() > 4096 { *spans = Vec::new(); }
+        if now.capacity() > (4 << 20) { *now = Vec::new(); }
+        if title.capacity() > (4 << 20) { *title = Vec::new(); }
+        if runs.capacity() > 16384 { *runs = Vec::new(); }
+        if failed.capacity() > 16384 { *failed = Vec::new(); }
+    });
 }
 
 /// For the frame-rate line, with [`late`]: what the line of flights did
