@@ -4802,6 +4802,7 @@ type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 #[derive(Default)]
 struct RelayLandScratch {
     back: Vec<Declared>,
+    back_index: FastMap<usize, usize>,
     back_ranges: Vec<Vec<(usize, usize)>>,
     landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
     ranges: Vec<(usize, usize)>,
@@ -4811,6 +4812,7 @@ struct RelayLandScratch {
 impl RelayLandScratch {
     /// Recycle per-shadow range vectors after hand-back has consumed them.
     fn recycle_back(&mut self) {
+        self.back_index.clear();
         for (_, mut ranges) in self.back.drain(..) {
             ranges.clear();
             if ranges.capacity() <= 1024 && self.back_ranges.len() < 1024 {
@@ -4825,6 +4827,9 @@ impl RelayLandScratch {
         const BACK_RANGES: usize = 1024;
         if self.back.capacity() > ITEMS {
             self.back = Vec::new();
+        }
+        if self.back_index.capacity() > ITEMS {
+            self.back_index = FastMap::default();
         }
         if self.back_ranges.capacity() > BACK_RANGES {
             self.back_ranges = Vec::new();
@@ -4848,6 +4853,7 @@ impl RelayLandScratch {
 fn relay_land_scratch_bounds_retained_capacities() {
     let mut scratch = RelayLandScratch::default();
     scratch.back.reserve(8193);
+    scratch.back_index.reserve(8193);
     scratch.landed.reserve(8193);
     scratch.ranges.reserve(65537);
     scratch.copy_ranges.reserve(65537);
@@ -4857,6 +4863,7 @@ fn relay_land_scratch_bounds_retained_capacities() {
     scratch.trim();
 
     assert_eq!(scratch.back.capacity(), 0);
+    assert_eq!(scratch.back_index.capacity(), 0);
     assert_eq!(scratch.landed.capacity(), 0);
     assert_eq!(scratch.ranges.capacity(), 0);
     assert_eq!(scratch.copy_ranges.capacity(), 0);
@@ -10101,22 +10108,19 @@ impl Host {
                 scratch.recycle_back();
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
-                        let existing = scratch
-                            .back
-                            .iter()
-                            .position(|(s, _)| std::sync::Arc::ptr_eq(s, shadow));
-                        if let Some(i) = existing {
-                            let all = &mut scratch.back[i].1;
-                            for range in ranges {
-                                if !all.contains(range) {
-                                    all.push(*range);
-                                }
-                            }
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        if let Some(&i) = scratch.back_index.get(&key) {
+                            // relay_hand_back joins and deduplicates these ranges
+                            // before scanning, so do not perform a quadratic
+                            // contains() check for every declaration here.
+                            scratch.back[i].1.extend(ranges.iter().copied());
                         } else {
                             let mut all = scratch.back_ranges.pop().unwrap_or_default();
                             all.clear();
                             all.extend(ranges.iter().copied());
+                            let i = scratch.back.len();
                             scratch.back.push((shadow.clone(), all));
+                            scratch.back_index.insert(key, i);
                         }
                     }
                 }
