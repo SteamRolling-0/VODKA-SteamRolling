@@ -1991,6 +1991,75 @@ fn root_signature(
 }
 
 #[cfg(test)]
+mod table_write_footprint_tests {
+    use super::*;
+
+    fn used(slot: u8, entry: u32) -> larp_shader::UsedResource {
+        larp_shader::UsedResource {
+            kind: larp_shader::ResourceType::Uav,
+            root: larp_shader::RootType::Table,
+            table_offset_dwords: entry * 8,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot,
+        }
+    }
+
+    fn write(slot: u8, entry: u32) -> larp_shader::resource::TableUavWrite {
+        larp_shader::resource::TableUavWrite { slot, entry }
+    }
+
+    #[test]
+    fn marks_only_exact_table_uav_entries() {
+        let used = [used(4, 2), used(4, 7)];
+        let writes = [write(4, 7)];
+        let bits = table_uav_write_bits(4, &used, &writes, true, 8).unwrap();
+        assert_eq!(bits, [1 << 7]);
+    }
+
+    #[test]
+    fn table_without_stores_has_an_empty_write_set() {
+        let used = [used(4, 2), used(4, 7)];
+        let bits = table_uav_write_bits(4, &used, &[], true, 8).unwrap();
+        assert_eq!(bits, [0]);
+    }
+
+    #[test]
+    fn dynamic_table_indices_keep_broad_fallback() {
+        let used = [used(4, 2), used(4, 7)];
+        let writes = [write(
+            4,
+            larp_shader::resource::ALL_TABLE_UAV_ENTRIES,
+        )];
+        assert!(table_uav_write_bits(4, &used, &writes, true, 8).is_none());
+    }
+
+    #[test]
+    fn incomplete_analysis_keeps_broad_fallback() {
+        let used = [used(4, 2)];
+        let writes = [write(4, 2)];
+        assert!(table_uav_write_bits(4, &used, &writes, false, 8).is_none());
+    }
+
+    #[test]
+    fn an_unmapped_or_non_uav_entry_keeps_broad_fallback() {
+        let used = [used(4, 2)];
+        assert!(table_uav_write_bits(4, &used, &[write(4, 3)], true, 8).is_none());
+        assert!(table_uav_write_bits(4, &used, &[write(4, 8)], true, 8).is_none());
+    }
+
+    #[test]
+    fn writes_for_other_root_tables_do_not_affect_this_table() {
+        let used = [used(4, 2)];
+        let writes = [write(9, 6)];
+        let bits = table_uav_write_bits(4, &used, &writes, true, 8).unwrap();
+        assert_eq!(bits, [0]);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
