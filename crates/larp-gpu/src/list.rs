@@ -674,7 +674,16 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
+        // Walk the earlier parts and final part directly. Building an
+        // intermediate Vec<(waits, Detached)> here duplicated per-submission
+        // storage before immediately consuming it.
+        let mut places = Vec::with_capacity(earlier.len() + 1);
+        let final_part = Detached {
+            host,
+            _uploads: uploads,
+            _state: Some(state),
+        };
+        for (waits, detached) in earlier
             .into_iter()
             .map(|part| {
                 (
@@ -686,17 +695,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                     },
                 )
             })
-            .collect();
-        pieces.push((
-            gate,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: Some(state),
-            },
-        ));
-        let mut places = Vec::new();
-        for (waits, detached) in pieces {
+            .chain(std::iter::once((gate, final_part)))
+        {
             if !waits.is_empty() {
                 parts.push((waits, Vec::new(), Vec::new()));
             }
