@@ -571,6 +571,7 @@ pub(crate) fn ready(
     addresses: &[u64],
     constants: &[u32],
     writes: bool,
+    precise_writes: Option<&[(u64, u64)]>,
 ) -> Option<Ready> {
     let mut guard = memory();
     if guard.is_none() {
@@ -599,6 +600,18 @@ pub(crate) fn ready(
         }
         if c >= 0x0100_0000 {
             m.name(u64::from(c) << 8);
+        }
+    }
+    // Exact stores can point outside the root view's first 4 MiB window.
+    // Name every page they may touch before publishing the heap's slot table.
+    if let Some(ranges) = precise_writes {
+        for &(start, end) in ranges {
+            let mut at = start;
+            while at < end {
+                let _ = m.map(at);
+                let page_end = (at / PAGE + 1) * PAGE;
+                at = end.min(page_end);
+            }
         }
     }
     let key = std::ptr::from_ref(heap) as usize;
@@ -655,7 +668,7 @@ pub(crate) fn ready(
     // copy) reads it as it stands; the copy is brought up to date again once
     // something names it.
     let key = |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
-    let looks = [(0, 2, true), (1, 3, writes)];
+    let looks = [(0, 2, true), (1, 3, writes && precise_writes.is_none())];
     let now = m.now;
     for (epoch, each, wanted) in looks {
         if !wanted || !list.first_use(key(epoch, m.handed)) {
@@ -690,6 +703,33 @@ pub(crate) fn ready(
                 crate::bufobj::directory_declared();
             } else {
                 c.shadow.gpu_writes(list, start, len);
+            }
+        }
+    }
+    // Precise ranges are processed on every dispatch: a command list may
+    // contain several dispatches with different root descriptor addresses.
+    if let Some(ranges) = precise_writes {
+        for &(start, end) in ranges {
+            let mut at = start;
+            while at < end {
+                let page = at / PAGE;
+                let page_end = ((page + 1) * PAGE).min(end);
+                let n = m.entry(page).0;
+                if n != 0
+                    && let Some(Some(c)) = m.copies.get(n as usize - 1)
+                {
+                    let (copy_start, copy_len) = c.span();
+                    let from = at.max(copy_start);
+                    let to = page_end.min(copy_start.saturating_add(copy_len));
+                    if from < to {
+                        if c.shadow.uploaded() {
+                            crate::bufobj::directory_declared();
+                        } else {
+                            c.shadow.gpu_writes(list, from, to - from);
+                        }
+                    }
+                }
+                at = page_end;
             }
         }
     }

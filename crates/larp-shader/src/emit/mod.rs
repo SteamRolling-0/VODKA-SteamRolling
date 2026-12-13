@@ -312,6 +312,10 @@ pub struct HostShader {
     /// Root UAVs (raw buffers) the shader reads or writes: `u<index>` in
     /// [`ROOT_CBV_SPACE`].
     pub root_uavs: Vec<u8>,
+    /// Statically described raw-address stores. The runtime narrows copyback
+    /// only when every store is provable and resolves to a root descriptor.
+    pub memory_writes: Vec<crate::resource::MemoryWrite>,
+    pub memory_writes_complete: bool,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
     /// Table descriptors (root parameter, dword in the table), in order,
@@ -466,6 +470,8 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
+        memory_writes: Vec::new(),
+        memory_writes_complete: true,
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
         half_accesses: 0,
@@ -1492,6 +1498,8 @@ fn emit_program(
         root_cbvs: l.root_cbvs,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
+        memory_writes: res.memory_writes.clone(),
+        memory_writes_complete: res.memory_writes_complete,
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
         half_accesses: l.half_accesses,

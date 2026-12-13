@@ -33,6 +33,26 @@ pub struct Address {
     pub dynamic: Option<Value>,
 }
 
+/// A store through a raw address. Its byte width is a conservative upper
+/// bound from the encoded data operand; `slot` is present only when the
+/// address is rooted in a root descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryWrite {
+    pub site: Site,
+    pub slot: Option<u8>,
+    pub offset: u32,
+    pub dynamic: Option<Value>,
+    pub bytes: u32,
+}
+
+fn write_bytes(data: Option<&Operand>) -> Option<u32> {
+    let dwords = match data? {
+        Operand::Scalar { dwords, .. } | Operand::Vector { dwords, .. } => *dwords,
+        _ => return None,
+    };
+    (dwords != 0).then_some(u32::from(dwords) * 4)
+}
+
 /// [`Address::param`] of the program's own code: a constant table the
 /// compiler appends after the code and reads through `s_getpc_b64`; the
 /// offset is then the byte offset in the code.
@@ -141,6 +161,10 @@ pub struct Resources {
     /// Every scalar memory access by address (`s_load_*`, `s_store_*`), and
     /// every global memory access (`global_*`, the dynamic term per lane).
     pub scalar: Vec<(Site, Address)>,
+    /// Raw-address stores whose instruction and data width were understood.
+    pub memory_writes: Vec<MemoryWrite>,
+    /// False if a possible raw-address store could not be represented.
+    pub memory_writes_complete: bool,
     pub descriptors: Vec<Descriptor>,
     /// Direct descriptor sources with a draw-evaluable index.
     pub root_indexed_views: Vec<RootIndexedView>,
@@ -207,6 +231,7 @@ pub fn track(
     let _zone = larp_tracy::zone!("shader: resource tracking");
     let t = Tracer::new(p, layout, stage, lanes)?;
     let mut out = Resources {
+        memory_writes_complete: true,
         params: p
             .inputs
             .iter()
@@ -233,6 +258,13 @@ pub fn track(
                 offset: inst.machine.offset,
                 what,
             };
+            if inst.name().is_empty()
+                || matches!(inst.name(), "s_setpc_b64" | "s_swappc_b64")
+            {
+                // store_flags() treats unknown instructions and indirect
+                // control flow conservatively; retain the broad fallback.
+                out.memory_writes_complete = false;
+            }
             let mut first_lane = Vec::new();
             let mut offset = Vec::new();
             let mut descriptor = |op: &Operand, role| -> Result<(), ShaderError> {
@@ -301,25 +333,64 @@ pub fn track(
                     base,
                     offset,
                     soffset,
+                    data,
                     ..
-                } if inst.name().contains("_load_") || inst.name().contains("_store_") => {
+                } if inst.name().contains("_load_")
+                    || inst.name().contains("_store_")
+                    || inst.name().contains("atomic") =>
+                {
                     let address = t
                         .smem_address(inst, base, *offset, soffset)
                         .or_else(|why| t.by_address(why))
                         .map_err(fail)?;
                     out.scalar.push((site, address));
+                    if inst.name().contains("_store_") || inst.name().contains("atomic") {
+                        if let Some(bytes) = write_bytes(data.as_ref()) {
+                            let slot = layout
+                                .get(address.param)
+                                .filter(|p| p.root == RootType::Descriptor)
+                                .map(|p| p.slot);
+                            out.memory_writes.push(MemoryWrite {
+                                site,
+                                slot,
+                                offset: address.offset,
+                                dynamic: address.dynamic,
+                                bytes,
+                            });
+                        } else {
+                            out.memory_writes_complete = false;
+                        }
+                    }
                 }
                 Fields::Flat {
                     addr,
                     saddr,
                     offset,
+                    data,
                     ..
-                } if inst.name().starts_with("global_") => {
+                } if inst.name().starts_with("global_") || inst.name().starts_with("flat_") => {
                     let address = t
                         .flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset)
                         .or_else(|why| t.by_address(why))
                         .map_err(fail)?;
                     out.scalar.push((site, address));
+                    if inst.name().contains("_store_") || inst.name().contains("atomic") {
+                        if let Some(bytes) = write_bytes(data.as_ref()) {
+                            let slot = layout
+                                .get(address.param)
+                                .filter(|p| p.root == RootType::Descriptor)
+                                .map(|p| p.slot);
+                            out.memory_writes.push(MemoryWrite {
+                                site,
+                                slot,
+                                offset: address.offset,
+                                dynamic: address.dynamic,
+                                bytes,
+                            });
+                        } else {
+                            out.memory_writes_complete = false;
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -2539,5 +2610,21 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
         247 => float(-4.0),
         248 => Some(0x3E22_F983),
         _ => None,
+    }
+}
+
+
+#[cfg(test)]
+mod memory_write_width_tests {
+    use super::write_bytes;
+    use crate::gfx10::Operand;
+
+    #[test]
+    fn store_width_uses_encoded_operand_dwords() {
+        assert_eq!(write_bytes(Some(&Operand::Scalar { code: 4, dwords: 1 })), Some(4));
+        assert_eq!(write_bytes(Some(&Operand::Vector { reg: 8, dwords: 2 })), Some(8));
+        assert_eq!(write_bytes(Some(&Operand::Vector { reg: 8, dwords: 4 })), Some(16));
+        assert_eq!(write_bytes(None), None);
+        assert_eq!(write_bytes(Some(&Operand::Const(0))), None);
     }
 }
