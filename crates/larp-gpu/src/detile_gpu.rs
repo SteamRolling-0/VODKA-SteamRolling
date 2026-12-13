@@ -257,7 +257,9 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
 /// whose output resources are the same scratch arena.
 // SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
 pub(crate) unsafe fn record_group(list: &ID3D12GraphicsCommandList, prepared: &[&Prepared]) {
-    let Some(first) = prepared.first() else { return };
+    if prepared.is_empty() {
+        return;
+    }
     let Some(pass) = pass() else { return };
     // SAFETY: the caller owns an open list and all resources are live.
     unsafe { record_group_with(pass, list, prepared) };
@@ -473,7 +475,6 @@ mod tests {
     #[test]
     #[ignore = "requires a D3D12 device"]
     fn gpu_matches_cpu_detile_byte_for_byte() {
-        use windows::core::Interface;
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Dxgi::Common::{
