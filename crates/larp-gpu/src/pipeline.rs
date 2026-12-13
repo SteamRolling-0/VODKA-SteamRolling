@@ -742,7 +742,26 @@ fn store_flags(program: &larp_shader::NativeProgram) -> (bool, bool, bool) {
                     stores = true;
                 }
             }
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
+            // s_buffer_* accesses use a descriptor and are covered by view
+            // tracking. Only scalar-address SMEM operations belong to the
+            // title-memory-by-address copyback path.
+            Encoding::Smem => match name {
+                Some(n) if n.starts_with("s_buffer_") => {
+                    if n.contains("store") || n.contains("atomic") {
+                        stores = true;
+                    }
+                }
+                Some(n) if n.contains("store") || n.contains("atomic") => {
+                    stores = true;
+                    by_address = true;
+                }
+                None => {
+                    stores = true;
+                    by_address = true;
+                }
+                _ => {}
+            },
+            Encoding::Flat | Encoding::Global => {
                 if name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
                     stores = true;
                     by_address = true;
