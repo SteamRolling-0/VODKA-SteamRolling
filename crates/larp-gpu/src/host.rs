@@ -7620,6 +7620,12 @@ impl Drop for CutExecuted {
     }
 }
 
+thread_local! {
+    /// Reused fence marks for the submission's grouped queue sends.
+    static GROUP_MARKS: std::cell::RefCell<Vec<u64>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -10565,7 +10571,14 @@ impl Host {
         ends: &[usize],
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         let actions = plan_group_actions(ends);
-        let mut marks = Vec::with_capacity(ends.len());
+        let mut marks = GROUP_MARKS.with(|cell| {
+            let mut marks = std::mem::take(&mut *cell.borrow_mut());
+            marks.clear();
+            if marks.capacity() < ends.len() {
+                marks.reserve(ends.len());
+            }
+            marks
+        });
         let mut start = 0;
         for action in actions {
             match action {
@@ -11655,7 +11668,7 @@ impl Host {
             ends.clear();
             SUBMIT_ENDS.set(ends);
             crate::submitzones::to(crate::submitzones::Place::After);
-            let (marks, fence) = match signalled {
+            let (mut marks, fence) = match signalled {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
@@ -11721,6 +11734,10 @@ impl Host {
             };
             sendprep::sent(&sent, runs.len());
             working(was_working);
+            if marks.capacity() > 8192 {
+                marks = Vec::new();
+            }
+            GROUP_MARKS.with(|cell| *cell.borrow_mut() = marks);
             batch.trim();
             SUBMIT_BATCH.with(|cell| *cell.borrow_mut() = Some(batch));
             return Some((submitted, sent));
