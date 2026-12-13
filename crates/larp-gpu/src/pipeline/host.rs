@@ -2020,6 +2020,16 @@ mod table_write_footprint_tests {
     }
 
     #[test]
+    fn tracks_entries_across_bitset_word_boundaries() {
+        let used = [used(4, 63), used(4, 64), used(4, 127)];
+        let writes = [write(4, 64), write(4, 127)];
+        let bits = table_uav_write_bits(4, &used, &writes, true, 128).unwrap();
+        assert_eq!(bits.len(), 2);
+        assert_eq!(bits[0], 0);
+        assert_eq!(bits[1], (1 << 0) | (1 << 63));
+    }
+
+    #[test]
     fn table_without_stores_has_an_empty_write_set() {
         let used = [used(4, 2), used(4, 7)];
         let bits = table_uav_write_bits(4, &used, &[], true, 8).unwrap();
