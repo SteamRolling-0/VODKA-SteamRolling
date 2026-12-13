@@ -41,7 +41,8 @@ pub struct MemoryWrite {
     pub site: Site,
     pub slot: Option<u8>,
     pub offset: u32,
-    pub dynamic: Option<Value>,
+    /// Whether an index or computed address term remains.
+    pub dynamic: bool,
     pub bytes: u32,
 }
 
