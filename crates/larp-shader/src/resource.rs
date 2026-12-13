@@ -132,6 +132,18 @@ impl Source {
     }
 }
 
+/// Adds every root-descriptor parameter that can supply a stored resource.
+/// Phi/select/lane alternatives are all included: this is a safe superset.
+fn note_root_descriptor_slots(source: &Source, layout: &[RootParam], slots: &mut Vec<u8>) {
+    for source in source.leaves() {
+        let Source::Built { address, .. } = source else { continue };
+        let Some(param) = layout.get(address.param) else { continue };
+        if param.root == RootType::Descriptor && !slots.contains(&param.slot) {
+            slots.push(param.slot);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     /// Image, buffer or `s_buffer_load` resource.
@@ -166,6 +178,10 @@ pub struct Resources {
     pub memory_writes: Vec<MemoryWrite>,
     /// False if a possible raw-address store could not be represented.
     pub memory_writes_complete: bool,
+    /// Root descriptor slots that have at least one buffer store/atomic.
+    pub root_uav_writes: Vec<u8>,
+    /// False if a descriptor store could not be classified safely.
+    pub root_uav_writes_complete: bool,
     pub descriptors: Vec<Descriptor>,
     /// Direct descriptor sources with a draw-evaluable index.
     pub root_indexed_views: Vec<RootIndexedView>,
@@ -233,6 +249,7 @@ pub fn track(
     let t = Tracer::new(p, layout, stage, lanes)?;
     let mut out = Resources {
         memory_writes_complete: true,
+        root_uav_writes_complete: true,
         params: p
             .inputs
             .iter()
@@ -265,6 +282,7 @@ pub fn track(
                 // store_flags() treats unknown instructions and indirect
                 // control flow conservatively; retain the broad fallback.
                 out.memory_writes_complete = false;
+                out.root_uav_writes_complete = false;
             }
             let mut first_lane = Vec::new();
             let mut offset = Vec::new();
@@ -284,6 +302,11 @@ pub fn track(
                     && let Some(v) = t.first_lane_offset(load)
                 {
                     offset.push((v, load));
+                }
+                if role == Role::Resource
+                    && (inst.name().contains("_store_") || inst.name().contains("atomic"))
+                {
+                    note_root_descriptor_slots(&source, layout, &mut out.root_uav_writes);
                 }
                 out.descriptors.push(Descriptor { site, role, source });
                 Ok(())
@@ -2614,6 +2637,98 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
     }
 }
 
+
+#[cfg(test)]
+mod root_uav_write_tests {
+    use super::*;
+
+    fn root(slot: u8) -> RootParam {
+        RootParam {
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: u32::from(slot),
+            user_data: 0,
+            slot,
+        }
+    }
+
+    fn built(param: usize) -> Source {
+        Source::Built {
+            address: Address { param, offset: 0, dynamic: None },
+            bits: 0,
+            words: [0; 2],
+        }
+    }
+
+    #[test]
+    fn records_root_descriptor_store_sources() {
+        let layout = [root(3)];
+        let mut slots = Vec::new();
+        note_root_descriptor_slots(&built(0), &layout, &mut slots);
+        assert_eq!(slots, [3]);
+    }
+
+    #[test]
+    fn dynamic_offsets_still_identify_the_root_descriptor_slot() {
+        let layout = [root(9)];
+        let source = Source::Built {
+            address: Address { param: 0, offset: 0, dynamic: Some(Value(11)) },
+            bits: 0,
+            words: [0; 2],
+        };
+        let mut slots = Vec::new();
+        note_root_descriptor_slots(&source, &layout, &mut slots);
+        assert_eq!(slots, [9]);
+    }
+
+    #[test]
+    fn includes_every_root_descriptor_selected_by_control_flow() {
+        let layout = [root(3), root(7)];
+        let source = Source::Phi {
+            block: 4,
+            args: vec![built(0), Source::Select {
+                scc: Value(1),
+                args: vec![built(1), Source::Loaded { load: (0, 0), first: 0 }],
+            }],
+        };
+        let mut slots = Vec::new();
+        note_root_descriptor_slots(&source, &layout, &mut slots);
+        assert_eq!(slots, [3, 7]);
+    }
+
+    #[test]
+    fn ignores_table_loaded_and_non_descriptor_sources() {
+        let layout = [RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 5,
+        }];
+        let mut slots = Vec::new();
+        note_root_descriptor_slots(&built(0), &layout, &mut slots);
+        note_root_descriptor_slots(
+            &Source::Loaded { load: (1, 2), first: 0 },
+            &layout,
+            &mut slots,
+        );
+        assert!(slots.is_empty());
+    }
+
+    #[test]
+    fn deduplicates_repeated_root_descriptor_slots() {
+        let layout = [root(3)];
+        let source = Source::Lanes {
+            mask: Value(2),
+            args: vec![built(0), built(0)],
+        };
+        let mut slots = Vec::new();
+        note_root_descriptor_slots(&source, &layout, &mut slots);
+        assert_eq!(slots, [3]);
+    }
+}
 
 #[cfg(test)]
 mod memory_write_width_tests {
