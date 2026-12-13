@@ -3908,7 +3908,16 @@ impl Shadow {
     /// bytes as read between them) and sends it up before the next
     /// submission. `title` is scratch memory.
     /// Returns the bytes written to title memory.
-    pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
+    pub(crate) fn card_merge(
+        &self,
+        at: usize,
+        gpu: &[u8],
+        title: &mut Vec<u8>,
+        runs: &mut Vec<(usize, usize)>,
+        failed: &mut Vec<(usize, usize)>,
+    ) -> usize {
+        runs.clear();
+        failed.clear();
         let start = self.start as usize;
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
@@ -3929,11 +3938,10 @@ impl Shadow {
             // As in `copy_back_with`: the card's byte where it is not what
             // it was before the submission, else the title's as read; the
             // CPU's side takes that, and only the card's runs are stored.
-            let mut runs = Vec::new();
-            merge_piece(gpu, old, title, 0, &mut runs);
+            merge_piece(gpu, old, title, 0, runs);
             old.copy_from_slice(title);
             // The last landing: a run not stored stays in the copy alone.
-            written = store_runs(start + at, title, &runs, &mut Vec::new());
+            written = store_runs(start + at, title, runs, failed);
         } else {
             // Title memory is not mapped there: the copy keeps what the
             // card wrote, as before.
