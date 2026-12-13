@@ -3561,6 +3561,7 @@ impl Shadow {
 
             let copied = UPDATE_MARKS_SCRATCH.with(|scratch| {
                 let mut marks = scratch.borrow_mut();
+                marks.clear();
                 let skip = cold_skip();
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
