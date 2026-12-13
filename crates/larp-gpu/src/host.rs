@@ -9807,6 +9807,8 @@ impl Host {
             // before these are done with (`card_done`).
             let differs = unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) };
             for plan in plans {
+                scratch.card_flags.clear();
+                scratch.card_fetched.clear();
                 scratch.card_flags.extend(plan.ranges.iter().flat_map(|r| {
                     (0..r.span.pieces).map(move |p| {
                         let flagged = !r.compared
@@ -9940,9 +9942,8 @@ impl Host {
         for chunk in scratch.card_pieces.chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
             chunk[0].0.opening(chunk.iter().map(|(_, lo, hi, _)| (*lo, *hi - *lo)));
         }
-        let mut title = Vec::new();
         let mut written = 0;
-        for (shadow, lo, hi, at) in &pieces {
+        for (shadow, lo, hi, at) in &scratch.card_pieces {
             // SAFETY: the mapping of the fetched bytes, `total` of them;
             // the copy into it has run.
             let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
