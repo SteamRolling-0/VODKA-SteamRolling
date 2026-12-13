@@ -2802,6 +2802,7 @@ impl Shadow {
         // been refreshed since, and keeps the bytes taken then).
         let first = self.inside(address, len);
         let mut parts = Vec::new();
+        let mut spare = Vec::new();
         let mut split = false;
         for &(a, e) in pending.iter() {
             // (Most declared ranges lie elsewhere in the copy. A closed
@@ -2814,20 +2815,24 @@ impl Shadow {
                 parts.push(first);
                 split = true;
             }
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
+            // Overlapping declarations can split the snapshot into several
+            // pieces. Reuse the previous pass's vector instead of allocating
+            // a new rest buffer for every overlap (dispatches often declare
+            // the same large heap through many overlapping views).
+            spare.clear();
+            for &(from, to) in &parts {
                 if e <= from || a >= to {
-                    rest.push((from, to));
+                    spare.push((from, to));
                     continue;
                 }
                 if from < a {
-                    rest.push((from, a));
+                    spare.push((from, a));
                 }
                 if e < to {
-                    rest.push((e, to));
+                    spare.push((e, to));
                 }
             }
-            parts = rest;
+            std::mem::swap(&mut parts, &mut spare);
         }
         pending.push(range);
         let taken: usize = if split {
