@@ -3481,6 +3481,10 @@ impl Shadow {
                 // Not watched (or nothing asked): copied whole.
                 bytes += group.iter().map(|&(a, b)| self.update_free(a, b)).sum::<usize>();
             }
+            // Avoid pinning an exceptional number of ranges on this thread.
+            if group.capacity() > 65536 {
+                *group = Vec::new();
+            }
             bytes
     
         })
