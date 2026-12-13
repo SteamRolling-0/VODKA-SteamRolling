@@ -10052,7 +10052,7 @@ impl Host {
             // SAFETY: inside the mapping of the slots (checked above); the
             // copy into it ran in the plan's flight, which the card has run.
             let gpu = unsafe { std::slice::from_raw_parts(*at as *const u8, hi - lo) };
-            written += shadow.card_merge_relay(*lo, gpu, *after, &mut title);
+            written += shadow.card_merge_relay(*lo, gpu, *after, title);
             bytes += (hi - lo) as u64;
         }
         for plan in plans {
