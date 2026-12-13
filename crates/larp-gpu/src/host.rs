@@ -14240,9 +14240,9 @@ fn submit_batch_reuses_normal_capacity_and_caps_pathological_capacity() {
     assert!(batch.index.capacity() >= 256);
     assert!(batch.ranges.capacity() >= 256);
 
-    batch.refreshes.reserve(8192);
-    batch.index.reserve(16384);
-    batch.ranges.reserve(8192);
+    batch.refreshes.reserve(8193);
+    batch.index.reserve(16385);
+    batch.ranges.reserve(8193);
     batch.trim();
     assert_eq!(batch.refreshes.capacity(), 0);
     assert_eq!(batch.index.capacity(), 0);
