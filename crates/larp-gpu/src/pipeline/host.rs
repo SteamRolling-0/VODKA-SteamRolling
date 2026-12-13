@@ -2016,7 +2016,7 @@ mod table_write_footprint_tests {
         let used = [used(4, 2), used(4, 7)];
         let writes = [write(4, 7)];
         let bits = table_uav_write_bits(4, &used, &writes, true, 8).unwrap();
-        assert_eq!(bits, [1 << 7]);
+        assert_eq!(bits, [1u64 << 7]);
     }
 
     #[test]
@@ -2026,7 +2026,7 @@ mod table_write_footprint_tests {
         let bits = table_uav_write_bits(4, &used, &writes, true, 128).unwrap();
         assert_eq!(bits.len(), 2);
         assert_eq!(bits[0], 0);
-        assert_eq!(bits[1], (1 << 0) | (1 << 63));
+        assert_eq!(bits[1], (1u64 << 0) | (1u64 << 63));
     }
 
     #[test]
