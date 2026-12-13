@@ -2776,7 +2776,9 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let mut parts = vec![self.inside(address, len)];
+        let first = self.inside(address, len);
+        let mut parts = Vec::new();
+        let mut split = false;
         for &(a, e) in pending.iter() {
             // (Most declared ranges lie elsewhere in the copy. A closed
             // range has no bytes in the snapshot.)
@@ -2784,6 +2786,10 @@ impl Shadow {
                 continue;
             }
             let (a, e) = self.inside(a, e - a);
+            if !split {
+                parts.push(first);
+                split = true;
+            }
             let mut rest = Vec::with_capacity(parts.len() + 1);
             for (from, to) in parts {
                 if e <= from || a >= to {
@@ -2800,7 +2806,11 @@ impl Shadow {
             parts = rest;
         }
         pending.push(range);
-        let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
+        let taken: usize = if split {
+            parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum()
+        } else {
+            first.1.saturating_sub(first.0)
+        };
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         if self.mapped {
             mapped_read(0, taken);
@@ -2826,7 +2836,11 @@ impl Shadow {
         SNAP_STATS[10].fetch_add(taken as u64, Ordering::Relaxed);
         let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
         let data = self.data as usize;
-        snaps.extend(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, at + from, to - from)));
+        if split {
+            snaps.extend(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, at + from, to - from)));
+        } else if first.0 < first.1 {
+            snaps.push((data + first.0, at + first.0, first.1 - first.0));
+        }
     }
 
     /// After the submission ran: copies the bytes its shaders wrote back
