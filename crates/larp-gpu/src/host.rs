@@ -8806,7 +8806,10 @@ impl Host {
                                     unreachable!("resolved GPU upload must reference a GPU upload op");
                                 };
                                 let arena = prepared.output.as_raw();
-                                let mut group = vec![(op_idx, into)];
+                                // Inline the common small groups so a one-mip
+                                // upload does not allocate two temporary vectors.
+                                let mut group = smallvec::SmallVec::<[(usize, usize); 8]>::new();
+                                group.push((op_idx, into));
                                 // Only combine consecutive dispatches which share the
                                 // same scratch resource. Their reservations are disjoint.
                                 while let Some(ResolvedOp::GpuUpload { op_idx: next, .. }) = pending.peek() {
@@ -8820,13 +8823,14 @@ impl Host {
                                         group.push((op_idx, into));
                                     }
                                 }
-                                let prepared_group: Vec<&crate::detile_gpu::Prepared> = group
-                                    .iter()
-                                    .map(|(index, _)| match &ops[*index] {
-                                        Op::GpuUpload { prepared, .. } => prepared,
-                                        _ => unreachable!("group contains only GPU uploads"),
-                                    })
-                                    .collect();
+                                let mut prepared_group =
+                                    smallvec::SmallVec::<[&crate::detile_gpu::Prepared; 8]>::new();
+                                for (index, _) in &group {
+                                    let Op::GpuUpload { prepared, .. } = &ops[*index] else {
+                                        unreachable!("group contains only GPU uploads");
+                                    };
+                                    prepared_group.push(prepared);
+                                }
                                 // SAFETY: every prepared item and its scratch reservation
                                 // remains held through this command-list submission.
                                 crate::detile_gpu::record_group(&list, &prepared_group);
