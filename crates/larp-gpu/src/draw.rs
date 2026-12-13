@@ -6560,16 +6560,35 @@ impl State {
                 }
                 &selected[..]
             };
+            let write_bits = if precise_table_uav_writes_enabled() {
+                table_plan.write_bits.as_deref()
+            } else {
+                None
+            };
+            if write_bits.is_some()
+                && table_plan.used.iter().any(|u| u.kind == ResourceType::Uav)
+            {
+                static REPORTED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !REPORTED.swap(true, Ordering::Relaxed) {
+                    let written_entries = write_bits
+                        .into_iter()
+                        .flatten()
+                        .map(|word| word.count_ones() as u64)
+                        .sum::<u64>();
+                    tracing::info!(
+                        slot,
+                        written_entries,
+                        "perf: precise table UAV write entries active"
+                    );
+                }
+            }
             let reads = Reads {
                 named: &table_plan.named,
                 bits: &table_plan.named_bits,
                 picks,
                 slot_bits: (!table_plan.every_slot).then_some(table_plan.slot_bits.as_slice()),
-                write_bits: if precise_table_uav_writes_enabled() {
-                    table_plan.write_bits.as_deref()
-                } else {
-                    None
-                },
+                write_bits,
             };
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // Expanded zero-copy standing-table fast path: ~95%+ of binds reuse a
