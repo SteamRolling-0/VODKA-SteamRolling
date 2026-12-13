@@ -4892,7 +4892,7 @@ impl RelayLandScratch {
         self.inflight_tickets.clear();
         self.inflight_newer.clear();
         self.inflight_outside.clear();
-        if self.inflight_pieces.capacity() > 65536 {
+        if self.inflight_pieces.capacity() > ITEMS * 2 {
             self.inflight_pieces = Vec::new();
         }
         if self.inflight_tickets.capacity() > ITEMS * 2 {
@@ -4920,6 +4920,10 @@ fn relay_land_scratch_bounds_retained_capacities() {
     scratch.card_flags.reserve(8193);
     scratch.card_fetched.reserve(16385);
     scratch.card_seen.reserve(16385);
+    scratch.inflight_pieces.reserve(16385);
+    scratch.inflight_tickets.reserve(16385);
+    scratch.inflight_newer.reserve(8193);
+    scratch.inflight_outside.reserve(8193);
     scratch.title.reserve((4 << 20) + 1);
     scratch.back_ranges.push(Vec::with_capacity(128));
     scratch.back_ranges.push(Vec::with_capacity(1025));
@@ -4935,6 +4939,10 @@ fn relay_land_scratch_bounds_retained_capacities() {
     assert_eq!(scratch.card_flags.capacity(), 0);
     assert_eq!(scratch.card_fetched.capacity(), 0);
     assert_eq!(scratch.card_seen.capacity(), 0);
+    assert_eq!(scratch.inflight_pieces.capacity(), 0);
+    assert_eq!(scratch.inflight_tickets.capacity(), 0);
+    assert_eq!(scratch.inflight_newer.capacity(), 0);
+    assert_eq!(scratch.inflight_outside.capacity(), 0);
     assert_eq!(scratch.title.capacity(), 0);
     assert_eq!(scratch.back_ranges.len(), 1);
     assert!(scratch.back_ranges[0].capacity() <= 1024);
@@ -10157,6 +10165,14 @@ impl Host {
         if let Some(last) = plans.iter().map(|p| p.sent_as).max() {
             crate::shadow::relay_fetched(last);
         }
+        scratch.inflight_pieces.clear();
+        scratch.inflight_tickets.clear();
+        scratch.inflight_newer.clear();
+        scratch.inflight_outside.clear();
+        scratch.card_flags.clear();
+        scratch.card_fetched.clear();
+        scratch.card_seen.clear();
+        scratch.title.clear();
         true
     }
 
