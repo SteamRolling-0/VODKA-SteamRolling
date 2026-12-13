@@ -355,7 +355,7 @@ pub fn track(
                                 site,
                                 slot,
                                 offset: address.offset,
-                                dynamic: address.dynamic,
+                                dynamic: address.dynamic.is_some(),
                                 bytes,
                             });
                         } else {
@@ -385,7 +385,7 @@ pub fn track(
                                 site,
                                 slot,
                                 offset: address.offset,
-                                dynamic: address.dynamic,
+                                dynamic: address.dynamic.is_some(),
                                 bytes,
                             });
                         } else {
