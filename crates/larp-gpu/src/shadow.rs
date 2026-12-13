@@ -860,20 +860,47 @@ static STORED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// `[from, to)` without the ranges of `skip`, in order.
 pub(crate) fn outside(from: usize, to: usize, skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    outside_ranges(&[(from, to)], skip)
+    let mut skip = skip;
+    let mut out = Vec::new();
+    outside_into(from, to, &mut skip, &mut out);
+    out
+}
+
+/// Reuses both the skip and output vectors while finding the complement.
+pub(crate) fn outside_into(
+    from: usize,
+    to: usize,
+    skip: &mut Vec<(usize, usize)>,
+    out: &mut Vec<(usize, usize)>,
+) {
+    skip.sort_unstable();
+    outside_sorted_into(&[(from, to)], skip, out);
 }
 
 // Tequila v0.2.0 (#641). `cut` returns disjoint requests in address order,
 // so a pending write need only be sorted once and retired at its right edge.
 fn outside_ranges(ranges: &[(usize, usize)], mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(ranges.len());
     skip.sort_unstable();
-    outside_sorted(ranges, &skip)
+    outside_sorted_into(ranges, &skip, &mut out);
+    out
+}
+
+/// Existing allocating wrapper for callers that need ownership of the result.
+fn outside_sorted(ranges: &[(usize, usize)], skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(ranges.len());
+    outside_sorted_into(ranges, skip, &mut out);
+    out
 }
 
 /// The complement of sorted, possibly overlapping `skip` ranges in `ranges`.
-fn outside_sorted(ranges: &[(usize, usize)], skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
+fn outside_sorted_into(
+    ranges: &[(usize, usize)],
+    skip: &[(usize, usize)],
+    out: &mut Vec<(usize, usize)>,
+) {
+    out.clear();
     let mut pending = skip;
-    let mut out = Vec::with_capacity(ranges.len());
     for &(from, to) in ranges {
         let mut at = from;
         while let Some(&(a, b)) = pending.first() {
@@ -894,7 +921,6 @@ fn outside_sorted(ranges: &[(usize, usize)], skip: &[(usize, usize)]) -> Vec<(us
             out.push((at, to));
         }
     }
-    out
 }
 
 /// Per-thread range scratch for grouping adjacent refresh pieces. A
@@ -6402,6 +6428,21 @@ mod taken_memory_tests {
     use super::*;
 
     #[test]
+    #[test]
+    fn outside_into_reuses_its_output_buffer() {
+        let mut skip = vec![(6, 8), (2, 4)];
+        let mut out = vec![(99, 100)];
+        outside_into(0, 10, &mut skip, &mut out);
+        assert_eq!(out, vec![(0, 2), (4, 6), (8, 10)]);
+        let capacity = out.capacity();
+
+        skip.clear();
+        skip.extend([(1, 3), (7, 9)]);
+        outside_into(0, 10, &mut skip, &mut out);
+        assert_eq!(out, vec![(0, 1), (3, 7), (9, 10)]);
+        assert!(out.capacity() >= capacity);
+    }
+
     fn outside_ranges_keeps_writes_across_gaps_and_skips_nested_writes() {
         let ranges = [(2, 5), (8, 10), (12, 20), (21, 24), (30, 36)];
         let busy = vec![(31, 33), (8, 9), (3, 14), (20, 21), (15, 17), (16, 19), (23, 30), (0, 2)];
