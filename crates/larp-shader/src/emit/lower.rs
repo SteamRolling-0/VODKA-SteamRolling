@@ -2822,43 +2822,39 @@ thread_local! {
     pub(super) static TEST_NATIVE_FP16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-fn native_fp16_requested(value: Option<&str>, nvidia: bool) -> bool {
-    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "on" | "true" | "yes") => true,
-        Some("0" | "off" | "false" | "no") => false,
-        Some(_) => false,
-        None => nvidia,
-    }
+fn native_fp16_requested(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
 }
 
-/// Native half arithmetic is enabled only when the selected device reports
-/// D3D12_OPTIONS4 support. NVIDIA is the default vendor until Wave64 parity is
-/// verified; other capable adapters may opt in explicitly with LARP_FP16_FULL=1.
+/// Native half arithmetic is opt-in until the exact translated shader set
+/// has been exercised on each host driver. The selected device must also
+/// report D3D12_OPTIONS4.Native16BitShaderOpsSupported.
 pub fn native_fp16_enabled() -> bool {
     #[cfg(test)]
     if let Some(enabled) = TEST_NATIVE_FP16.get() {
         return enabled;
     }
-    static REQUESTED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let requested = *REQUESTED.get_or_init(|| {
-        std::env::var("LARP_FP16_FULL")
-            .ok()
-            .map(|value| native_fp16_requested(Some(&value), false))
-    });
+    static REQUESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     HOST_NATIVE_FP16.load(std::sync::atomic::Ordering::Relaxed)
-        && requested.unwrap_or_else(host_nvidia)
+        && *REQUESTED.get_or_init(|| {
+            std::env::var("LARP_FP16_FULL")
+                .ok()
+                .is_some_and(|value| native_fp16_requested(Some(&value)))
+        })
 }
 
 #[cfg(test)]
 #[test]
-fn native_fp16_switch_defaults_to_nvidia_and_honours_overrides() {
-    assert!(native_fp16_requested(None, true));
-    assert!(!native_fp16_requested(None, false));
+fn native_fp16_switch_is_opt_in_and_honours_overrides() {
+    assert!(!native_fp16_requested(None));
     for value in ["1", "on", "true", "yes"] {
-        assert!(native_fp16_requested(Some(value), false), "{value}");
+        assert!(native_fp16_requested(Some(value)), "{value}");
     }
     for value in ["0", "off", "false", "no", "unexpected"] {
-        assert!(!native_fp16_requested(Some(value), true), "{value}");
+        assert!(!native_fp16_requested(Some(value)), "{value}");
     }
 }
 
