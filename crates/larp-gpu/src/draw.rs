@@ -7169,7 +7169,7 @@ impl State {
             let e = built.entries[i];
             worked += 1;
             let decoded = crate::descriptor::record_from_words(bind_record(captured, table, in_heap, i, k));
-            if let Some(lasts) = state.read_entry(list, built.words[k as usize], decoded, entry_kind(e)) {
+            if let Some(lasts) = state.read_entry(list, built.words[k as usize], decoded, entry_kind(e), reads.writes(k)) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.lasts_mask |= 1u8 << (lasts as u8);
                 built.owed -= 1;
@@ -7288,6 +7288,7 @@ impl State {
         word: u32,
         record: Option<DecodedRecord>,
         kind: ResourceType,
+        writes: Option<bool>,
     ) -> Option<Lasts> {
         use crate::descriptor::stage;
         if let Some(DecodedRecord::Staged(r)) = record
@@ -7306,7 +7307,7 @@ impl State {
             if let Some(taken) = stage::find(&r, &self.live)
                 && taken.index() == word
             {
-                return match readable(list, kind, taken.view(), Some(&taken), None) {
+                return match readable(list, kind, taken.view(), Some(&taken), writes) {
                     Some(steady) if self.seen.named.test(n) => {
                         self.seen.made_ready(list, n, steady);
                         Some(steady.lasts())
@@ -7317,7 +7318,7 @@ impl State {
         }
         match decoded_view(record) {
             Some(View::Constant(..)) | None => Some(Lasts::List),
-            Some(view) => readable(list, kind, &view, None, None).map(Steady::lasts),
+            Some(view) => readable(list, kind, &view, None, writes).map(Steady::lasts),
         }
     }
 
