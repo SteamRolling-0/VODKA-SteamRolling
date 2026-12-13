@@ -750,11 +750,29 @@ impl Flights {
 /// that write. Each caller sets the reference itself. (The merge of a
 /// waited-for submission stores the merged stretch back into the copy.)
 fn merge_piece(now: &[u8], was: &[u8], title: &mut [u8], at: usize, runs: &mut Vec<(usize, usize)>) {
-    for (a, n) in changed_runs(now, was) {
-        let (card, title) = (&now[a..a + n], &mut title[a..a + n]);
+    // Walk changed runs in place: materialising changed_runs here allocated
+    // a temporary vector for every piece before filtering against title bytes.
+    let n = now.len().min(was.len());
+    let mut i = 0;
+    while i < n {
+        // Equal bytes, eight at a time while they last.
+        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
+            i += 8;
+        }
+        while i < n && now[i] == was[i] {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let first = i;
+        while i < n && now[i] != was[i] {
+            i += 1;
+        }
+        let (card, title) = (&now[first..i], &mut title[first..i]);
         if title != card {
             title.copy_from_slice(card);
-            runs.push((at + a, n));
+            runs.push((at + first, i - first));
         }
     }
 }
