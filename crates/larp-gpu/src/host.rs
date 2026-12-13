@@ -4783,12 +4783,11 @@ fn flagged_pieces_into(
     fetched: &mut std::collections::HashSet<(usize, u32)>,
 ) {
     fetched.clear();
-    fetched.extend(
-        flags
-            .iter()
-            .filter(|(_, _, flagged)| *flagged)
-            .map(|&(copy, piece, _)| (copy, piece)),
-    );
+    for &(copy, piece, flagged) in flags {
+        if flagged {
+            fetched.insert((copy, piece));
+        }
+    }
 }
 
 fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(usize, u32)> {
@@ -4872,16 +4871,16 @@ impl RelayLandScratch {
         self.card_flags.clear();
         self.card_fetched.clear();
         self.card_seen.clear();
-        if self.card_pieces.capacity() > 65536 {
+        if self.card_pieces.capacity() > ITEMS {
             self.card_pieces = Vec::new();
         }
-        if self.card_flags.capacity() > 65536 {
+        if self.card_flags.capacity() > ITEMS {
             self.card_flags = Vec::new();
         }
-        if self.card_fetched.capacity() > 65536 {
+        if self.card_fetched.capacity() > ITEMS * 2 {
             self.card_fetched = std::collections::HashSet::new();
         }
-        if self.card_seen.capacity() > 65536 {
+        if self.card_seen.capacity() > ITEMS * 2 {
             self.card_seen = std::collections::HashSet::new();
         }
     }
@@ -4896,6 +4895,10 @@ fn relay_land_scratch_bounds_retained_capacities() {
     scratch.landed.reserve(8193);
     scratch.ranges.reserve(65537);
     scratch.copy_ranges.reserve(65537);
+    scratch.card_pieces.reserve(8193);
+    scratch.card_flags.reserve(8193);
+    scratch.card_fetched.reserve(16385);
+    scratch.card_seen.reserve(16385);
     scratch.title.reserve((4 << 20) + 1);
     scratch.back_ranges.push(Vec::with_capacity(128));
     scratch.back_ranges.push(Vec::with_capacity(1025));
@@ -4907,6 +4910,10 @@ fn relay_land_scratch_bounds_retained_capacities() {
     assert_eq!(scratch.landed.capacity(), 0);
     assert_eq!(scratch.ranges.capacity(), 0);
     assert_eq!(scratch.copy_ranges.capacity(), 0);
+    assert_eq!(scratch.card_pieces.capacity(), 0);
+    assert_eq!(scratch.card_flags.capacity(), 0);
+    assert_eq!(scratch.card_fetched.capacity(), 0);
+    assert_eq!(scratch.card_seen.capacity(), 0);
     assert_eq!(scratch.title.capacity(), 0);
     assert_eq!(scratch.back_ranges.len(), 1);
     assert!(scratch.back_ranges[0].capacity() <= 1024);
