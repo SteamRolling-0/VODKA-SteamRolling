@@ -4183,6 +4183,18 @@ struct CardRange {
 }
 
 /// What a submission does for copies in the card's memory.
+/// Scratch storage reused by the submission thread while fetching and
+/// merging card-side shader writes.
+#[derive(Default)]
+struct CardBackScratch {
+    pieces: Vec<(usize, usize, usize, u64)>,
+    written: Vec<usize>,
+    title: Vec<u8>,
+    runs: Vec<(usize, usize)>,
+    failed: Vec<(usize, usize)>,
+    seen: std::collections::HashSet<(usize, usize, usize)>,
+}
+
 struct CardPlan {
     ranges: Vec<CardRange>,
     /// The compare, run after the submission's lists.
@@ -10077,12 +10089,11 @@ impl Host {
     /// (the fetch goes to the graphics queue). `seen` holds the pieces
     /// fetched already since the card was last waited for (several
     /// submissions settled together name the same ones).
-    fn card_back(
-        &self,
-        plan: &CardPlan,
-        submitted: &mut [u64; 2],
-        seen: &mut std::collections::HashSet<(usize, usize, usize)>,
-    ) {
+    fn card_back(&self, plan: &CardPlan, submitted: &mut [u64; 2], scratch: &mut CardBackScratch) {
+        let CardBackScratch { pieces, written, title, runs, failed, seen } = scratch;
+        pieces.clear();
+        written.clear();
+        seen.clear();
         let _zone = larp_tracy::zone!("card copies back");
         if plan.ranges.is_empty() {
             return;
@@ -10096,7 +10107,6 @@ impl Host {
         let differs = unsafe { std::slice::from_raw_parts(work.differs.1 as *const u32, (work.differs.2 / 4) as usize) };
         // The pieces to fetch: the range, the offsets in its copy, and
         // where the bytes come down.
-        let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         for (i, r) in plan.ranges.iter().enumerate() {
             for p in 0..r.span.pieces {
@@ -10111,7 +10121,7 @@ impl Host {
             }
             crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
         }
-        let mut written = vec![0usize; plan.ranges.len()];
+        written.resize(plan.ranges.len(), 0);
         if !pieces.is_empty() {
             if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
                 let size = total.next_multiple_of(16 << 20);
@@ -10129,7 +10139,7 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    for &(i, lo, hi, at) in &pieces {
+                    for &(i, lo, hi, at) in pieces.iter() {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
@@ -10159,16 +10169,15 @@ impl Host {
             for chunk in pieces.chunk_by(|a, b| a.0 == b.0) {
                 plan.ranges[chunk[0].0].shadow.opening(chunk.iter().map(|&(_, lo, hi, _)| (lo, hi - lo)));
             }
-            let mut title = Vec::new();
-            for &(i, lo, hi, at) in &pieces {
+            for &(i, lo, hi, at) in pieces.iter() {
                 // SAFETY: the mapping of the fetched bytes, `total` of
                 // them; the copy into it has run.
                 let gpu = unsafe { std::slice::from_raw_parts((*data + at as usize) as *const u8, hi - lo) };
-                let merged = plan.ranges[i].shadow.card_merge(lo, gpu, &mut title);
+                let merged = plan.ranges[i].shadow.card_merge(lo, gpu, title, runs, failed);
                 written[i] += merged;
             }
         }
-        for (r, written) in plan.ranges.iter().zip(written) {
+        for (r, &written) in plan.ranges.iter().zip(written.iter()) {
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             let (from, to) = r.declared;
             #[cfg(feature = "diagnostics")]
@@ -11601,7 +11610,14 @@ impl Host {
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
-            self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
+            thread_local! {
+                static CARD_BACK_SCRATCH: std::cell::RefCell<CardBackScratch> =
+                    std::cell::RefCell::new(CardBackScratch::default());
+            }
+            CARD_BACK_SCRATCH.with(|scratch| {
+                let mut scratch = scratch.borrow_mut();
+                self.card_back(card, &mut submitted, &mut scratch);
+            });
         }
         hand_back(&back);
         if let Some(card) = card {
