@@ -3401,7 +3401,9 @@ impl Shadow {
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
-                if let Some((now, written)) = crate::watch::writes_marked(first, last, true, None) {
+                let copied = WATCH_SCRATCH.with(|cell| {
+                    let mut written = cell.borrow_mut();
+                    let now = crate::watch::writes_marked_into(first, last, true, None, &mut written)?;
                     if self.watched.load(Ordering::Relaxed) == 0 {
                         let _ = self.watched.compare_exchange(
                             0,
@@ -3430,6 +3432,9 @@ impl Shadow {
                         add(C::Checked, asked as u64);
                         add(C::Unchanged, asked.saturating_sub(copied) as u64);
                     }
+                    Some(copied)
+                });
+                if let Some(copied) = copied {
                     bytes += copied;
                     continue;
                 }
@@ -3555,9 +3560,15 @@ impl Shadow {
                 marks.clear();
             }
 
-            if let Some((now, written)) =
-                crate::watch::writes_marked(from, to, false, skip.then_some(&mut marks))
-            {
+            let copied = WATCH_SCRATCH.with(|cell| {
+                let mut written = cell.borrow_mut();
+                let now = crate::watch::writes_marked_into(
+                    from,
+                    to,
+                    false,
+                    skip.then_some(&mut marks),
+                    &mut written,
+                )?;
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -3592,6 +3603,9 @@ impl Shadow {
                     add(C::Checked, (to - from) as u64);
                     add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
                 }
+                Some(copied)
+            });
+            if let Some(copied) = copied {
                 return copied;
             }
 
