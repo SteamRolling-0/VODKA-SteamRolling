@@ -4778,6 +4778,18 @@ fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
 /// 64 KiB piece; the compare hashes the whole piece for each and stores
 /// the hash, so the second of them may find it stored already and not
 /// flag it.
+fn flagged_pieces_into(
+    flags: &[(usize, u32, bool)],
+    fetched: &mut std::collections::HashSet<(usize, u32)>,
+) {
+    fetched.clear();
+    for &(copy, piece, flagged) in flags {
+        if flagged {
+            fetched.insert((copy, piece));
+        }
+    }
+}
+
 fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(usize, u32)> {
     flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect()
 }
@@ -4796,6 +4808,150 @@ const LATE_MOST: usize = 256;
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
 type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
+type RelayCardPiece = (std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64);
+type RelayInflightPiece = (std::sync::Arc<crate::shadow::Shadow>, usize, usize, usize, u64);
+
+/// Per-landing vectors. Retain their allocations on the relay thread instead
+/// of reallocating range lists and landing state for every flight.
+#[derive(Default)]
+struct RelayLandScratch {
+    back: Vec<Declared>,
+    back_index: FastMap<usize, usize>,
+    back_ranges: Vec<Vec<(usize, usize)>>,
+    landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+    ranges: Vec<(usize, usize)>,
+    copy_ranges: Vec<(usize, usize, usize)>,
+    title: Vec<u8>,
+    card_pieces: Vec<RelayCardPiece>,
+    card_flags: Vec<(usize, u32, bool)>,
+    card_fetched: std::collections::HashSet<(usize, u32)>,
+    card_seen: std::collections::HashSet<(usize, usize, usize)>,
+    inflight_pieces: Vec<RelayInflightPiece>,
+    inflight_tickets: std::collections::HashMap<(usize, u32), u32>,
+    inflight_newer: Vec<(usize, usize)>,
+    inflight_outside: Vec<(usize, usize)>,
+}
+
+impl RelayLandScratch {
+    /// Recycle per-shadow range vectors after hand-back has consumed them.
+    fn recycle_back(&mut self) {
+        self.back_index.clear();
+        for (_, mut ranges) in self.back.drain(..) {
+            ranges.clear();
+            if ranges.capacity() <= 1024 && self.back_ranges.len() < 1024 {
+                self.back_ranges.push(ranges);
+            }
+        }
+    }
+
+    /// Do not retain pathological high-water allocations across a long session.
+    fn trim(&mut self) {
+        const ITEMS: usize = 8192;
+        const BACK_RANGES: usize = 1024;
+        if self.back.capacity() > ITEMS {
+            self.back = Vec::new();
+        }
+        if self.back_index.capacity() > ITEMS {
+            self.back_index = FastMap::default();
+        }
+        if self.back_ranges.capacity() > BACK_RANGES {
+            self.back_ranges = Vec::new();
+        }
+        self.back_ranges
+            .retain(|ranges| ranges.capacity() <= BACK_RANGES);
+        if self.landed.capacity() > ITEMS {
+            self.landed = Vec::new();
+        }
+        if self.ranges.capacity() > 65536 {
+            self.ranges = Vec::new();
+        }
+        if self.copy_ranges.capacity() > 65536 {
+            self.copy_ranges = Vec::new();
+        }
+        self.title.clear();
+        if self.title.capacity() > (4 << 20) {
+            self.title = Vec::new();
+        }
+        self.card_pieces.clear();
+        self.card_flags.clear();
+        self.card_fetched.clear();
+        self.card_seen.clear();
+        if self.card_pieces.capacity() > ITEMS {
+            self.card_pieces = Vec::new();
+        }
+        if self.card_flags.capacity() > ITEMS {
+            self.card_flags = Vec::new();
+        }
+        if self.card_fetched.capacity() > ITEMS * 2 {
+            self.card_fetched = std::collections::HashSet::new();
+        }
+        if self.card_seen.capacity() > ITEMS * 2 {
+            self.card_seen = std::collections::HashSet::new();
+        }
+        self.inflight_pieces.clear();
+        self.inflight_tickets.clear();
+        self.inflight_newer.clear();
+        self.inflight_outside.clear();
+        if self.inflight_pieces.capacity() > ITEMS * 2 {
+            self.inflight_pieces = Vec::new();
+        }
+        if self.inflight_tickets.capacity() > ITEMS * 2 {
+            self.inflight_tickets = std::collections::HashMap::new();
+        }
+        if self.inflight_newer.capacity() > ITEMS {
+            self.inflight_newer = Vec::new();
+        }
+        if self.inflight_outside.capacity() > ITEMS {
+            self.inflight_outside = Vec::new();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn relay_land_scratch_bounds_retained_capacities() {
+    let mut scratch = RelayLandScratch::default();
+    scratch.back.reserve(8193);
+    scratch.back_index.reserve(8193);
+    scratch.landed.reserve(8193);
+    scratch.ranges.reserve(65537);
+    scratch.copy_ranges.reserve(65537);
+    scratch.card_pieces.reserve(8193);
+    scratch.card_flags.reserve(8193);
+    scratch.card_fetched.reserve(16385);
+    scratch.card_seen.reserve(16385);
+    scratch.inflight_pieces.reserve(16385);
+    scratch.inflight_tickets.reserve(16385);
+    scratch.inflight_newer.reserve(8193);
+    scratch.inflight_outside.reserve(8193);
+    scratch.title.reserve((4 << 20) + 1);
+    scratch.back_ranges.push(Vec::with_capacity(128));
+    scratch.back_ranges.push(Vec::with_capacity(1025));
+
+    scratch.trim();
+
+    assert_eq!(scratch.back.capacity(), 0);
+    assert_eq!(scratch.back_index.capacity(), 0);
+    assert_eq!(scratch.landed.capacity(), 0);
+    assert_eq!(scratch.ranges.capacity(), 0);
+    assert_eq!(scratch.copy_ranges.capacity(), 0);
+    assert_eq!(scratch.card_pieces.capacity(), 0);
+    assert_eq!(scratch.card_flags.capacity(), 0);
+    assert_eq!(scratch.card_fetched.capacity(), 0);
+    assert_eq!(scratch.card_seen.capacity(), 0);
+    assert_eq!(scratch.inflight_pieces.capacity(), 0);
+    assert_eq!(scratch.inflight_tickets.capacity(), 0);
+    assert_eq!(scratch.inflight_newer.capacity(), 0);
+    assert_eq!(scratch.inflight_outside.capacity(), 0);
+    assert_eq!(scratch.title.capacity(), 0);
+    assert_eq!(scratch.back_ranges.len(), 1);
+    assert!(scratch.back_ranges[0].capacity() <= 1024);
+}
+
+thread_local! {
+    static RELAY_LAND_SCRATCH: std::cell::RefCell<RelayLandScratch> =
+        std::cell::RefCell::new(RelayLandScratch::default());
+}
 
 /// Per host copy, ranges (address, end) a submission's card copies wrote
 /// from another host copy ([`refresh_late`]), and that copy: kept closed
@@ -9657,48 +9813,63 @@ impl Host {
     /// With [`inflight_fetch`] the pieces are first looked for where the
     /// flights' own compare lists put them ([`Host::relay_card_inflight`]);
     /// only a landing that cannot take them from there fetches, as here.
-    fn relay_card_back(&self, plans: &[&CardPlan], fetch: &mut Option<RelayFetch>) {
+    fn relay_card_back(
+        &self,
+        plans: &[&CardPlan],
+        fetch: &mut Option<RelayFetch>,
+        scratch: &mut RelayLandScratch,
+    ) {
         let _zone = larp_tracy::zone!("relay: card copies back");
         if inflight_fetch() {
-            let landed = self.relay_card_inflight(plans);
+            let landed = self.relay_card_inflight(plans, scratch);
             inflight_tickets_landed(plans);
             if landed {
                 return;
             }
+            scratch.inflight_pieces.clear();
+            scratch.inflight_tickets.clear();
+            scratch.inflight_newer.clear();
+            scratch.inflight_outside.clear();
         }
+        scratch.card_pieces.clear();
+        scratch.card_flags.clear();
+        scratch.card_fetched.clear();
+        scratch.card_seen.clear();
+        scratch.title.clear();
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
         };
-        let mut pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         if let Some((differs, dwords)) = differs {
             // SAFETY: the mapping of the results. The compares of these
             // plans have run, and their dwords are given to no other plan
             // before these are done with (`card_done`).
             let differs = unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) };
-            let mut seen = std::collections::HashSet::new();
             for plan in plans {
-                let flags: Vec<(usize, u32, bool)> = plan
-                    .ranges
-                    .iter()
-                    .flat_map(|r| {
-                        (0..r.span.pieces).map(move |p| {
-                            let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| d != 0);
-                            (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, flagged)
-                        })
+                scratch.card_flags.clear();
+                scratch.card_fetched.clear();
+                scratch.card_flags.extend(plan.ranges.iter().flat_map(|r| {
+                    (0..r.span.pieces).map(move |p| {
+                        let flagged = !r.compared
+                            || differs.get((r.at + p) as usize).is_none_or(|&d| d != 0);
+                        (
+                            std::sync::Arc::as_ptr(&r.shadow) as usize,
+                            r.span.first + p,
+                            flagged,
+                        )
                     })
-                    .collect();
-                let fetched = flagged_pieces(&flags);
+                }));
+                flagged_pieces_into(&scratch.card_flags, &mut scratch.card_fetched);
                 for r in &plan.ranges {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
-                        if !fetched.contains(&(copy, r.span.first + p)) {
+                        if !scratch.card_fetched.contains(&(copy, r.span.first + p)) {
                             continue;
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                        if lo < hi && seen.insert((copy, lo, hi)) {
-                            pieces.push((r.shadow.clone(), lo, hi, total));
+                        if lo < hi && scratch.card_seen.insert((copy, lo, hi)) {
+                            scratch.card_pieces.push((r.shadow.clone(), lo, hi, total));
                             total += (hi - lo) as u64;
                         }
                     }
@@ -9706,7 +9877,7 @@ impl Host {
                 }
             }
         }
-        if pieces.is_empty() {
+        if scratch.card_pieces.is_empty() {
             if inflight_fetch() {
                 // The next merge may be of a flight in the air now, with
                 // bytes from when it ran: only sends up to these plans' are
@@ -9746,7 +9917,7 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                for (shadow, lo, hi, at) in &pieces {
+                for (shadow, lo, hi, at) in &scratch.card_pieces {
                     list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
                 }
                 list.Close()?;
@@ -9795,29 +9966,28 @@ impl Host {
             && after > 1
             && let Some(inflight) = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|w| w.inflight.as_mut())
         {
-            inflight.brought.extend(pieces.iter().map(|(shadow, lo, hi, _)| (shadow.clone(), *lo, *hi, after - 1)));
+            inflight.brought.extend(scratch.card_pieces.iter().map(|(shadow, lo, hi, _)| (shadow.clone(), *lo, *hi, after - 1)));
         }
         let us = waiting.elapsed().as_micros() as u64;
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
         {
             use crate::shadow::CARD_STATS;
-            CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);
+            CARD_STATS[3].fetch_add(scratch.card_pieces.len() as u64, Ordering::Relaxed);
             CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
             CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
             CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
         }
         // The pieces' guards opened together, copy by copy, before any is
         // put back.
-        for chunk in pieces.chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
+        for chunk in scratch.card_pieces.chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
             chunk[0].0.opening(chunk.iter().map(|(_, lo, hi, _)| (*lo, *hi - *lo)));
         }
-        let mut title = Vec::new();
         let mut written = 0;
-        for (shadow, lo, hi, at) in &pieces {
+        for (shadow, lo, hi, at) in &scratch.card_pieces {
             // SAFETY: the mapping of the fetched bytes, `total` of them;
             // the copy into it has run.
             let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
-            let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
+            let merged = shadow.card_merge_relay(*lo, gpu, after, &mut scratch.title);
             written += merged;
         }
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
@@ -9863,11 +10033,10 @@ impl Host {
     /// shortcut: all or nothing per landing, and a plan whose pieces overflow
     /// the slots lands the old way for all its pieces, not only the ones
     /// left out.
-    fn relay_card_inflight(&self, plans: &[&CardPlan]) -> bool {
+    fn relay_card_inflight(&self, plans: &[&CardPlan], scratch: &mut RelayLandScratch) -> bool {
         let _zone = larp_tracy::zone!("relay: card copies fetched in flight");
         use std::sync::Arc;
-        type Piece = (Arc<crate::shadow::Shadow>, usize, usize, usize, u64);
-        let mut pieces: Vec<Piece> = Vec::new();
+        scratch.inflight_pieces.clear();
         {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             let Some(work) = work.as_ref() else {
@@ -9896,8 +10065,10 @@ impl Host {
                     return false;
                 }
                 // Pieces (copy, number) the compare flagged, with their ticket.
-                let mut tickets: std::collections::HashMap<(usize, u32), u32> = std::collections::HashMap::new();
-                let mut flags: Vec<(usize, u32, bool)> = Vec::new();
+                scratch.inflight_tickets.clear();
+                scratch.card_flags.clear();
+                scratch.card_fetched.clear();
+                scratch.card_seen.clear();
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
@@ -9913,26 +10084,25 @@ impl Host {
                                 INFLIGHT_STATS[2].fetch_add(1, Ordering::Relaxed);
                                 return false;
                             }
-                            tickets.insert((copy, r.span.first + p), entry);
+                            scratch.inflight_tickets.insert((copy, r.span.first + p), entry);
                         }
-                        flags.push((copy, r.span.first + p, flag != 0));
+                        scratch.card_flags.push((copy, r.span.first + p, flag != 0));
                     }
                 }
-                let fetched = flagged_pieces(&flags);
-                let mut seen = std::collections::HashSet::new();
+                flagged_pieces_into(&scratch.card_flags, &mut scratch.card_fetched);
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
                         let piece = r.span.first + p;
-                        if !fetched.contains(&(copy, piece)) {
+                        if !scratch.card_fetched.contains(&(copy, piece)) {
                             continue;
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                        if lo >= hi || !seen.insert((copy, lo, hi)) {
+                        if lo >= hi || !scratch.card_seen.insert((copy, lo, hi)) {
                             continue;
                         }
                         let from = inflight_piece_from(&r.span, p);
-                        let Some(&k) = tickets.get(&(copy, piece)) else {
+                        let Some(&k) = scratch.inflight_tickets.get(&(copy, piece)) else {
                             return false;
                         };
                         if lo < from || (hi - from) as u64 > INFLIGHT_SLOT {
@@ -9940,14 +10110,33 @@ impl Host {
                         }
                         let slot = inflight.fetched.1 + (k % slots) as usize * INFLIGHT_SLOT as usize;
                         // Bytes a fetch the old way brought after this flight ran.
-                        let newer: Vec<(usize, usize)> = inflight
-                            .brought
-                            .iter()
-                            .filter(|b| b.3 >= plan.sent_as && Arc::ptr_eq(&b.0, &r.shadow) && b.1 < hi && b.2 > lo)
-                            .map(|b| (b.1, b.2))
-                            .collect();
-                        for (a, b) in crate::shadow::outside(lo, hi, newer) {
-                            pieces.push((r.shadow.clone(), a, b, slot + (a - from), plan.sent_as));
+                        scratch.inflight_newer.clear();
+                        scratch.inflight_newer.extend(
+                            inflight
+                                .brought
+                                .iter()
+                                .filter(|b| {
+                                    b.3 >= plan.sent_as
+                                        && Arc::ptr_eq(&b.0, &r.shadow)
+                                        && b.1 < hi
+                                        && b.2 > lo
+                                })
+                                .map(|b| (b.1, b.2)),
+                        );
+                        crate::shadow::outside_into(
+                            lo,
+                            hi,
+                            &mut scratch.inflight_newer,
+                            &mut scratch.inflight_outside,
+                        );
+                        for &(a, b) in &scratch.inflight_outside {
+                            scratch.inflight_pieces.push((
+                                r.shadow.clone(),
+                                a,
+                                b,
+                                slot + (a - from),
+                                plan.sent_as,
+                            ));
                         }
                     }
                 }
@@ -9955,13 +10144,13 @@ impl Host {
         }
         // Outside the lock: no slot of these plans is written over before
         // their tickets are landed (`inflight_tickets_landed`, after this).
-        let mut title = Vec::new();
+        scratch.title.clear();
         let (mut written, mut bytes) = (0, 0u64);
-        for (shadow, lo, hi, at, after) in &pieces {
+        for (shadow, lo, hi, at, after) in &scratch.inflight_pieces {
             // SAFETY: inside the mapping of the slots (checked above); the
             // copy into it ran in the plan's flight, which the card has run.
             let gpu = unsafe { std::slice::from_raw_parts(*at as *const u8, hi - lo) };
-            written += shadow.card_merge_relay(*lo, gpu, *after, &mut title);
+            written += shadow.card_merge_relay(*lo, gpu, *after, &mut scratch.title);
             bytes += (hi - lo) as u64;
         }
         for plan in plans {
@@ -9970,12 +10159,20 @@ impl Host {
             }
         }
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
-        INFLIGHT_STATS[0].fetch_add(pieces.len() as u64, Ordering::Relaxed);
+        INFLIGHT_STATS[0].fetch_add(scratch.inflight_pieces.len() as u64, Ordering::Relaxed);
         INFLIGHT_STATS[1].fetch_add(bytes, Ordering::Relaxed);
         // The next merge is of a later plan, or a fetch the old way sent now.
         if let Some(last) = plans.iter().map(|p| p.sent_as).max() {
             crate::shadow::relay_fetched(last);
         }
+        scratch.inflight_pieces.clear();
+        scratch.inflight_tickets.clear();
+        scratch.inflight_newer.clear();
+        scratch.inflight_outside.clear();
+        scratch.card_flags.clear();
+        scratch.card_fetched.clear();
+        scratch.card_seen.clear();
+        scratch.title.clear();
         true
     }
 
@@ -9991,8 +10188,13 @@ impl Host {
         let _zone = larp_tracy::zone!("relay: land flights");
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
+        let mut scratch = RELAY_LAND_SCRATCH
+            .with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        scratch.landed.clear();
+        scratch.ranges.clear();
+        scratch.copy_ranges.clear();
         {
-            let flights: Vec<&Flight> = items
+            let flights: smallvec::SmallVec<[&Flight; 8]> = items
                 .iter()
                 .filter_map(|l| match l {
                     Late::Run(flight) => Some(flight),
@@ -10019,24 +10221,29 @@ impl Host {
                         last_notes(&runs)
                     ));
                 }
-                let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
-                self.relay_card_back(&plans, fetch);
-                let mut back: Vec<Declared> = Vec::new();
+                let plans: smallvec::SmallVec<[&CardPlan; 8]> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
+                self.relay_card_back(&plans, fetch, &mut scratch);
+                scratch.recycle_back();
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
-                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                            Some((_, all)) => {
-                                for range in ranges {
-                                    if !all.contains(range) {
-                                        all.push(*range);
-                                    }
-                                }
-                            }
-                            None => back.push((shadow.clone(), ranges.clone())),
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        if let Some(&i) = scratch.back_index.get(&key) {
+                            // relay_hand_back joins and deduplicates these ranges
+                            // before scanning, so do not perform a quadratic
+                            // contains() check for every declaration here.
+                            scratch.back[i].1.extend(ranges.iter().copied());
+                        } else {
+                            let mut all = scratch.back_ranges.pop().unwrap_or_default();
+                            all.clear();
+                            all.extend(ranges.iter().copied());
+                            let i = scratch.back.len();
+                            scratch.back.push((shadow.clone(), all));
+                            scratch.back_index.insert(key, i);
                         }
                     }
                 }
-                relay_hand_back(&back);
+                relay_hand_back(&scratch.back);
+                scratch.recycle_back();
                 // Only now, and flight by flight: a range another flight
                 // in the air declared too stays closed to refreshes.
                 for flight in &flights {
@@ -10049,7 +10256,6 @@ impl Host {
         }
         // In the order given: what tells the title the card is done.
         let mut last = 0;
-        let mut landed = Vec::new();
         for item in items {
             match item {
                 Late::Run(mut flight) => {
@@ -10063,7 +10269,7 @@ impl Host {
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
-                    landed.push((flight.lists, flight.order));
+                    scratch.landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
                 Late::Signal(fence, value) => crate::fence::set(fence.as_this(), value),
@@ -10087,9 +10293,11 @@ impl Host {
                 in_hand,
                 ..
             } = &mut *line;
-            if !landed.is_empty() {
+            if !scratch.landed.is_empty() {
                 let at = std::time::Instant::now();
-                kept.extend(landed.into_iter().map(|(lists, order)| (at, lists, order)));
+                for (lists, order) in scratch.landed.drain(..) {
+                    kept.push((at, lists, order));
+                }
                 let waiting: usize = kept.iter().map(|(_, lists, _)| lists.len()).sum();
                 LAND_STATS[0].fetch_max(waiting as u64, Ordering::Relaxed);
             }
@@ -10098,26 +10306,26 @@ impl Host {
             written.clear();
             by_copy.clear();
             *lists = 0;
-            let mut ranges = Vec::new();
-            let mut copy_ranges = Vec::new();
+            scratch.ranges.clear();
+            scratch.copy_ranges.clear();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
                     for (shadow, r) in &flight.back {
                         let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.extend(r.iter().copied());
-                        copy_ranges.extend(r.iter().map(|&(a, b)| (owner, a, b)));
+                        scratch.ranges.extend(r.iter().copied());
+                        scratch.copy_ranges.extend(r.iter().map(|&(a, b)| (owner, a, b)));
                     }
-                    ranges.extend(flight.backs.iter().copied());
-                    copy_ranges.extend(flight.backs.iter().map(|&(a, b)| (0, a, b)));
+                    scratch.ranges.extend(flight.backs.iter().copied());
+                    scratch.copy_ranges.extend(flight.backs.iter().map(|&(a, b)| (0, a, b)));
                     for (owner, a, b) in closed_in_line(&flight.closed) {
-                        ranges.push((a, b));
-                        copy_ranges.push((owner, a, b));
+                        scratch.ranges.push((a, b));
+                        scratch.copy_ranges.push((owner, a, b));
                     }
                 }
             }
-            join_ranges(written, ranges);
-            join_copy_ranges(by_copy, copy_ranges);
+            join_ranges(written, scratch.ranges.drain(..));
+            join_copy_ranges(by_copy, scratch.copy_ranges.drain(..));
             in_air_changed(written, by_copy);
             *settling = false;
             // What queues hold is looked at by the helper thread (it takes
@@ -10136,6 +10344,9 @@ impl Host {
         if last > 0 {
             bury(last);
         }
+        scratch.recycle_back();
+        scratch.trim();
+        RELAY_LAND_SCRATCH.with(|cell| *cell.borrow_mut() = scratch);
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
