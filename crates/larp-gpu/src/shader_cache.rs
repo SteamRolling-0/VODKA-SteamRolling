@@ -236,7 +236,8 @@ fn build() -> &'static [u8; 32] {
             }
             hash.update(&[0]);
         }
-        // And which clean-up passes ran over the translated code.
+        // And which native arithmetic mode and clean-up passes ran over the translated code.
+        hash.update(&[u8::from(larp_shader::emit::native_fp16_enabled())]);
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
     })
