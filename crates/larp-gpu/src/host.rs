@@ -6897,11 +6897,13 @@ fn relay_hand_back(back: &[Declared]) {
     let found = crate::shadow::find_all(&work);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
-    let (mut now, mut title) = (Vec::new(), Vec::new());
+    // Reuse changed-run and failed-store buffers across every differing
+    // range in this landing; a fresh pair per range churned the allocator.
+    let (mut now, mut title, mut runs, mut failed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for ((shadow, from, to), found) in work.iter().zip(found) {
         let mut written = 0;
         for (at, n) in found {
-            written += shadow.relay_merge(at, n, &mut now, &mut title);
+            written += shadow.relay_merge(at, n, &mut now, &mut title, &mut runs, &mut failed);
         }
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
