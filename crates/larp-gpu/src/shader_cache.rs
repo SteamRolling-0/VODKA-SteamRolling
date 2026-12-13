@@ -441,8 +441,9 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         self.id
     }
     fn version(&self) -> u32 {
-        // Version 2 adds exact raw-address write-footprint metadata.
-        3
+        // Version 3 adds exact raw-address write-footprint metadata.
+        // Version 4 adds root-UAV write-slot metadata.
+        4
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -504,7 +505,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH2";
+const MAGIC: &[u8; 4] = b"VSH3";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -625,6 +626,9 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, write.bytes);
     }
     word(&mut out, u32::from(s.memory_writes_complete));
+    word(&mut out, s.root_uav_writes.len() as u32);
+    out.extend(&s.root_uav_writes);
+    word(&mut out, u32::from(s.root_uav_writes_complete));
     out
 }
 
@@ -732,6 +736,12 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         1 => true,
         _ => return None,
     };
+    let root_uav_writes = r.list()?;
+    let root_uav_writes_complete = match r.word()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -749,6 +759,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         slot_views,
         memory_writes,
         memory_writes_complete,
+        root_uav_writes,
+        root_uav_writes_complete,
     })
 }
 
@@ -790,12 +802,15 @@ mod tests {
                 },
             ],
             memory_writes_complete: true,
+            root_uav_writes: vec![3, 7],
+            root_uav_writes_complete: true,
         };
         let encoded = encode(&shader);
         assert_eq!(decode(&encoded), Some(shader.clone()));
 
         let mut incomplete = shader;
         incomplete.memory_writes_complete = false;
+        incomplete.root_uav_writes_complete = false;
         assert_eq!(decode(&encode(&incomplete)), Some(incomplete));
     }
 

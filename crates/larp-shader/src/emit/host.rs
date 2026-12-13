@@ -627,6 +627,8 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         memory_writes: Vec::new(),
         // A synthetic shader has no source-level write analysis.
         memory_writes_complete: false,
+        root_uav_writes: Vec::new(),
+        root_uav_writes_complete: false,
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
         half_accesses: 0,
