@@ -274,6 +274,33 @@ const CARD_LEAST: u64 = 1 << 20;
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
 
+/// Parses the experimental GPU-side compare threshold in KiB. Keep the
+/// supported range bounded so a typo cannot send tiny transient buffers to
+/// card memory or effectively disable the existing path.
+fn card_least_from(value: Option<&str>) -> u64 {
+    value
+        .map(str::trim)
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|kb| (256..=4096).contains(kb))
+        .map(|kb| kb << 10)
+        .unwrap_or(CARD_LEAST)
+}
+
+/// Minimum title-buffer size for the card-side compare path. Default remains
+/// 1 MiB; `LARP_SHADOW_CARD_MIN_KB` allows controlled workload experiments.
+fn card_least() -> u64 {
+    static LEAST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LEAST.get_or_init(|| {
+        let value = std::env::var("LARP_SHADOW_CARD_MIN_KB").ok();
+        let least = card_least_from(value.as_deref());
+        tracing::info!(
+            minimum_kb = least >> 10,
+            "shadow copies: GPU-side compare minimum (LARP_SHADOW_CARD_MIN_KB)"
+        );
+        least
+    })
+}
+
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -335,7 +362,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (card_least(), CARD_MOST);
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -452,7 +479,7 @@ fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
-        *spilled = size >= CARD_LEAST && crate::cardmem::placeline::enabled() && host.card_mapped_supported();
+        *spilled = size >= card_least() && crate::cardmem::placeline::enabled() && host.card_mapped_supported();
         return None;
     }
     let made = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true);
@@ -2199,7 +2226,7 @@ impl Drop for Shadow {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
                 TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
             }
-        } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
+        } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < card_least() {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
@@ -5495,7 +5522,7 @@ fn windows_in_heaps() -> (u64, u64) {
 
 /// Small copies asked for this frame, by placement ([`SMALL`]).
 fn note_small(shadow: &Shadow) {
-    if !shadow.owned && !shadow.mapped && shadow.len.next_multiple_of(1 << 16) < CARD_LEAST {
+    if !shadow.owned && !shadow.mapped && shadow.len.next_multiple_of(1 << 16) < card_least() {
         // Read first: most asks find it noted (a store each time made
         // every binding thread write the copy's line).
         let frame = crate::frame::current();
@@ -5887,7 +5914,7 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     // A small one in the PC's memory alone: counted alive until its drop.
-    if card.is_none() && size < CARD_LEAST {
+    if card.is_none() && size < card_least() {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
     }
     shadow.slab = slab;
@@ -7462,5 +7489,28 @@ mod released_range_filter_tests {
         assert!(pending.contains(&b));
         assert_eq!(free, vec![a, c]);
         assert!(free.capacity() >= capacity);
+    }
+}
+
+
+#[cfg(test)]
+mod card_compare_threshold_tests {
+    use super::{CARD_LEAST, card_least_from};
+
+    #[test]
+    fn threshold_defaults_and_rejects_out_of_range_values() {
+        assert_eq!(card_least_from(None), CARD_LEAST);
+        assert_eq!(card_least_from(Some("invalid")), CARD_LEAST);
+        assert_eq!(card_least_from(Some("0")), CARD_LEAST);
+        assert_eq!(card_least_from(Some("128")), CARD_LEAST);
+        assert_eq!(card_least_from(Some("8192")), CARD_LEAST);
+    }
+
+    #[test]
+    fn threshold_accepts_bounded_kib_values() {
+        assert_eq!(card_least_from(Some("256")), 256 << 10);
+        assert_eq!(card_least_from(Some("512")), 512 << 10);
+        assert_eq!(card_least_from(Some("1024")), 1024 << 10);
+        assert_eq!(card_least_from(Some("4096")), 4096 << 10);
     }
 }
