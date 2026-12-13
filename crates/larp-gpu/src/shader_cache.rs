@@ -715,6 +715,10 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        // The cache format predates raw-address write analysis. Without the
+        // original shader analysis, retain conservative write tracking.
+        memory_writes: Vec::new(),
+        memory_writes_complete: false,
     })
 }
 
