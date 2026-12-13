@@ -168,8 +168,16 @@ static SHARED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
 };
-static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None, making: false });
-static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None, making: false });
+static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+    counts: &COUNTS,
+    now: None,
+    making: false,
+});
+static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+    counts: &SHARED_COUNTS,
+    now: None,
+    making: false,
+});
 static SLABS_READY: Condvar = Condvar::new();
 static SHARED_READY: Condvar = Condvar::new();
 
@@ -256,14 +264,22 @@ fn place_outside_lock<H: Clone>(
 
         state.making = true;
         drop(state);
-        let mut making = Making { slabs, ready, active: true };
+        let mut making = Making {
+            slabs,
+            ready,
+            active: true,
+        };
         let heap = make.take().expect("a slab heap is made at most once")();
         state = slabs.lock().unwrap_or_else(|e| e.into_inner());
         state.making = false;
         making.active = false;
 
         let placed = if let Some(heap) = heap
-            && may_grow(state.counts.live.load(Relaxed), state.counts.kept.load(Relaxed), bytes)
+            && may_grow(
+                state.counts.live.load(Relaxed),
+                state.counts.kept.load(Relaxed),
+                bytes,
+            )
         {
             let counts = state.counts;
             counts.kept.fetch_add(HEAP, Relaxed);
@@ -271,7 +287,11 @@ fn place_outside_lock<H: Clone>(
             let (at, end) = fit(0, bytes).expect("every eligible copy fits a fresh slab");
             counts.live.fetch_add(bytes, Relaxed);
             let placed = Placed { book: book.clone(), bytes };
-            state.now = Some(Now { heap: heap.clone(), next: end, book });
+            state.now = Some(Now {
+                heap: heap.clone(),
+                next: end,
+                book,
+            });
             Some((heap, at, placed))
         } else {
             None
@@ -335,13 +355,16 @@ mod tests {
         Box::leak(Box::default())
     }
 
-
     #[test]
     fn heap_creation_releases_the_slab_lock_for_existing_capacity() {
         use std::sync::Barrier;
 
         let c = counts();
-        let slabs = Mutex::new(Slabs::<u32> { counts: c, now: None, making: false });
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+            making: false,
+        });
         let ready = Condvar::new();
         let seed = place_outside_lock(ALIGN, &slabs, &ready, || Some(1)).unwrap();
         {
@@ -370,7 +393,10 @@ mod tests {
             assert_eq!((second.0, second.1), (1, HEAP - ALIGN));
 
             release.wait();
-            let first = first.join().unwrap().expect("the new slab should be installed");
+            let first = first
+                .join()
+                .unwrap()
+                .expect("the new slab should be installed");
             assert_eq!((first.0, first.1), (2, 0));
             drop((first, second));
         });
@@ -382,7 +408,11 @@ mod tests {
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
         let c = counts();
-        let slabs = Mutex::new(Slabs::<u32> { counts: c, now: None, making: false });
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+            making: false,
+        });
         let ready = Condvar::new();
         let failed = catch_unwind(AssertUnwindSafe(|| {
             place_outside_lock(ALIGN, &slabs, &ready, || panic!("simulated heap creation panic"))
