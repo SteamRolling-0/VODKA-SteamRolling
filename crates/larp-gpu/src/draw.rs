@@ -9418,6 +9418,27 @@ mod tests {
     }
 
     #[test]
+    fn precise_table_write_bits_distinguish_written_and_read_only_entries() {
+        let named = [Some(ResourceType::Uav); 128];
+        let bits = [u64::MAX; 2];
+        let picks = [];
+        let slot_bits = None;
+        let write_bits = [1 << 2, 1 << 6];
+        let reads = Reads {
+            named: &named,
+            bits: &bits,
+            picks: &picks,
+            slot_bits,
+            write_bits: Some(&write_bits),
+        };
+        assert_eq!(reads.writes(2), Some(true));
+        assert_eq!(reads.writes(3), Some(false));
+        assert_eq!(reads.writes(70), Some(true));
+        assert_eq!(reads.writes(130), Some(false));
+        assert_eq!(Reads { write_bits: None, ..reads }.writes(2), None);
+    }
+
+    #[test]
     fn single_slots_are_taken_in_order_from_the_current_heap() {
         let mut slots = SingleSlots { heap: 4, remaining: 12..14 };
         assert_eq!(slots.take(4), Some(12));
