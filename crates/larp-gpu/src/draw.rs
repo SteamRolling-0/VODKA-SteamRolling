@@ -3930,7 +3930,7 @@ impl State {
                     precise = false;
                     break;
                 };
-                if write.dynamic.is_some()
+                if write.dynamic
                     || write.bytes == 0
                     || write.offset > i32::MAX as u32
                 {
