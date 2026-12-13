@@ -909,6 +909,9 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        // Replacement code has no translated-instruction write analysis.
+        memory_writes: Vec::new(),
+        memory_writes_complete: false,
     };
     for p in &native.layout {
         match p.root {
