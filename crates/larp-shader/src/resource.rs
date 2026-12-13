@@ -194,12 +194,9 @@ fn note_table_uav_writes(
                 if param.root != RootType::Table {
                     continue;
                 }
-                let entry = if address.dynamic.is_some() {
-                    ALL_TABLE_UAV_ENTRIES
-                } else {
-                    address.offset / 32
-                };
-                (param.slot, entry)
+                // A descriptor built directly from a table base is not
+                // necessarily tied to one table entry; retain all used UAVs.
+                (param.slot, ALL_TABLE_UAV_ENTRIES)
             }
             _ => continue,
         };
