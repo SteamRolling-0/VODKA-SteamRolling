@@ -4807,6 +4807,7 @@ struct RelayLandScratch {
     landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
     ranges: Vec<(usize, usize)>,
     copy_ranges: Vec<(usize, usize, usize)>,
+    title: Vec<u8>,
 }
 
 impl RelayLandScratch {
@@ -4845,6 +4846,10 @@ impl RelayLandScratch {
         if self.copy_ranges.capacity() > 65536 {
             self.copy_ranges = Vec::new();
         }
+        self.title.clear();
+        if self.title.capacity() > (4 << 20) {
+            self.title = Vec::new();
+        }
     }
 }
 
@@ -4857,6 +4862,7 @@ fn relay_land_scratch_bounds_retained_capacities() {
     scratch.landed.reserve(8193);
     scratch.ranges.reserve(65537);
     scratch.copy_ranges.reserve(65537);
+    scratch.title.reserve((4 << 20) + 1);
     scratch.back_ranges.push(Vec::with_capacity(128));
     scratch.back_ranges.push(Vec::with_capacity(1025));
 
@@ -4867,6 +4873,7 @@ fn relay_land_scratch_bounds_retained_capacities() {
     assert_eq!(scratch.landed.capacity(), 0);
     assert_eq!(scratch.ranges.capacity(), 0);
     assert_eq!(scratch.copy_ranges.capacity(), 0);
+    assert_eq!(scratch.title.capacity(), 0);
     assert_eq!(scratch.back_ranges.len(), 1);
     assert!(scratch.back_ranges[0].capacity() <= 1024);
 }
@@ -9736,10 +9743,15 @@ impl Host {
     /// With [`inflight_fetch`] the pieces are first looked for where the
     /// flights' own compare lists put them ([`Host::relay_card_inflight`]);
     /// only a landing that cannot take them from there fetches, as here.
-    fn relay_card_back(&self, plans: &[&CardPlan], fetch: &mut Option<RelayFetch>) {
+    fn relay_card_back(
+        &self,
+        plans: &[&CardPlan],
+        fetch: &mut Option<RelayFetch>,
+        title: &mut Vec<u8>,
+    ) {
         let _zone = larp_tracy::zone!("relay: card copies back");
         if inflight_fetch() {
-            let landed = self.relay_card_inflight(plans);
+            let landed = self.relay_card_inflight(plans, title);
             inflight_tickets_landed(plans);
             if landed {
                 return;
@@ -9942,7 +9954,7 @@ impl Host {
     /// shortcut: all or nothing per landing, and a plan whose pieces overflow
     /// the slots lands the old way for all its pieces, not only the ones
     /// left out.
-    fn relay_card_inflight(&self, plans: &[&CardPlan]) -> bool {
+    fn relay_card_inflight(&self, plans: &[&CardPlan], title: &mut Vec<u8>) -> bool {
         let _zone = larp_tracy::zone!("relay: card copies fetched in flight");
         use std::sync::Arc;
         type Piece = (Arc<crate::shadow::Shadow>, usize, usize, usize, u64);
@@ -10034,7 +10046,7 @@ impl Host {
         }
         // Outside the lock: no slot of these plans is written over before
         // their tickets are landed (`inflight_tickets_landed`, after this).
-        let mut title = Vec::new();
+        title.clear();
         let (mut written, mut bytes) = (0, 0u64);
         for (shadow, lo, hi, at, after) in &pieces {
             // SAFETY: inside the mapping of the slots (checked above); the
@@ -10104,7 +10116,7 @@ impl Host {
                     ));
                 }
                 let plans: smallvec::SmallVec<[&CardPlan; 8]> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
-                self.relay_card_back(&plans, fetch);
+                self.relay_card_back(&plans, fetch, &mut scratch.title);
                 scratch.recycle_back();
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
