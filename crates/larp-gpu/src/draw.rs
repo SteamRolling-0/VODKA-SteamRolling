@@ -1369,6 +1369,8 @@ struct Reads<'a> {
     picks: &'a [u32],
     /// Slots that need a view instead of a byte address. None means every slot.
     slot_bits: Option<&'a [u64]>,
+    /// Exact UAV entries the shader may write; None retains broad fallback.
+    write_bits: Option<&'a [u64]>,
 }
 
 impl Reads<'_> {
@@ -1378,6 +1380,13 @@ impl Reads<'_> {
 
     fn has(&self, k: u32) -> bool {
         self.names(k) || self.picks.binary_search(&k).is_ok()
+    }
+
+    #[inline]
+    fn writes(&self, k: u32) -> Option<bool> {
+        let bits = self.write_bits?;
+        let index = k as usize / 64;
+        Some(bits.get(index).is_some_and(|word| word & (1 << (k % 64)) != 0))
     }
 
     #[inline(always)]
@@ -6541,6 +6550,11 @@ impl State {
                 bits: &table_plan.named_bits,
                 picks,
                 slot_bits: (!table_plan.every_slot).then_some(table_plan.slot_bits.as_slice()),
+                write_bits: if precise_table_uav_writes_enabled() {
+                    table_plan.write_bits.as_deref()
+                } else {
+                    None
+                },
             };
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // Expanded zero-copy standing-table fast path: ~95%+ of binds reuse a
@@ -9171,7 +9185,7 @@ mod tests {
             entries: vec![2 | (crate::tablefill::UAV << crate::tablefill::CLASS_SHIFT), 0, 3],
             ..Default::default()
         };
-        let reads = Reads { named: &[], bits: &[], picks: &[], slot_bits: None };
+        let reads = Reads { named: &[], bits: &[], picks: &[], slot_bits: None, write_bits: None };
         let mut snapshot = TableSnapshot::default();
         let capture = |snapshot: &mut TableSnapshot, table: &[[u64; 4]]| {
             snapshot.capture(&built, true, 0, reads, &[8, 24], |k| {
@@ -9206,7 +9220,7 @@ mod tests {
         built.owe();
         let mut named = vec![None; 66];
         named[65] = Some(ResourceType::Srv);
-        let reads = Reads { named: &named, bits: &[0, 2], picks: &[1, 3, 7, 65, 100], slot_bits: None };
+        let reads = Reads { named: &named, bits: &[0, 2], picks: &[1, 3, 7, 65, 100], slot_bits: None, write_bits: None };
         let mut snapshot = TableSnapshot::default();
         snapshot.capture(&built, true, 0, reads, &[8], |_| [42; 4]);
         let mut visited = Vec::new();
@@ -9245,7 +9259,7 @@ mod tests {
         for k in [1, 2, 3] {
             named[k] = Some(ResourceType::Srv);
         }
-        let reads = Reads { named: &named, bits: &[0b1110], picks: &[2, 64, 65, 66], slot_bits: Some(&[4, 2]) };
+        let reads = Reads { named: &named, bits: &[0b1110], picks: &[2, 64, 65, 66], slot_bits: Some(&[4, 2]), write_bits: None };
         let mut snapshot = TableSnapshot::default();
         let mut visit = |reads, dirty| {
             let mut visited = Vec::new();
@@ -9373,7 +9387,7 @@ mod tests {
     fn standing_byte_views_respect_slot_and_read_masks() {
         let mut named = [None; 64];
         named[63] = Some(ResourceType::Srv);
-        let reads = Reads { named: &named, bits: &[1 << 63], picks: &[64], slot_bits: None };
+        let reads = Reads { named: &named, bits: &[1 << 63], picks: &[64], slot_bits: None, write_bits: None };
         assert!(!reads.needs_byte_views(&[]));
         assert!(reads.needs_byte_views(&[127]));
         assert!(!Reads { slot_bits: Some(&[]), ..reads }.needs_byte_views(&[63, 64]));
