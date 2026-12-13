@@ -1114,12 +1114,13 @@ impl SingleSlots {
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, tables } = self;
+        let Scratch { values, made, addresses, constants, rtvs, tables, write_ranges } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
         constants.reuse();
         rtvs.reuse();
+        write_ranges.reuse();
         if let Some(tables) = tables {
             tables.words.reuse();
             tables.starts.reuse();
