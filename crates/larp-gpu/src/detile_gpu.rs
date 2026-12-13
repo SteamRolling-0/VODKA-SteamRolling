@@ -4,7 +4,7 @@ use larp_formats::texture::{Dimension, Layout, Swizzle};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
-use windows::core::s;
+use windows::core::{s, Interface};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::hostmem::Pool;
@@ -259,6 +259,17 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
 pub(crate) unsafe fn record_group(list: &ID3D12GraphicsCommandList, prepared: &[&Prepared]) {
     let Some(first) = prepared.first() else { return };
     let Some(pass) = pass() else { return };
+    // SAFETY: the caller owns an open list and all resources are live.
+    unsafe { record_group_with(pass, list, prepared) };
+}
+
+// SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
+unsafe fn record_group_with(
+    pass: &Pass,
+    list: &ID3D12GraphicsCommandList,
+    prepared: &[&Prepared],
+) {
+    let Some(first) = prepared.first() else { return };
     debug_assert!(prepared.iter().all(|p| p.output.as_raw() == first.output.as_raw()));
     // SAFETY: the caller owns an open list and all resources are live. The
     // scratch reservations are disjoint, so dispatches have no UAV dependency
@@ -675,7 +686,7 @@ mod tests {
                 let texture_location = copy_location(&texture, None);
                 let output_location = copy_location(&prepared.output, Some(prepared.footprint));
                 let readback_location = copy_location(&readback, Some(footprint));
-                record_with(&pass, &list, &prepared);
+                record_group_with(&pass, &list, &[&prepared]);
                 list.CopyTextureRegion(&texture_location, 0, 0, 0, &output_location, None);
                 list.ResourceBarrier(&[crate::host::transition(
                     &prepared.output,
