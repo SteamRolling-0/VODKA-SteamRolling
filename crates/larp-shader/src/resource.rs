@@ -178,7 +178,11 @@ fn note_table_uav_writes(
                 if param.root != RootType::Table {
                     continue;
                 }
-                let entry = if address.dynamic.is_some() {
+                // A non-zero table-range base is ambiguous here: the root
+                // parameter's GPU address may already include that range
+                // offset. Keep that table broad rather than double-counting
+                // or omitting the range base.
+                let entry = if address.dynamic.is_some() || param.table_offset_dwords != 0 {
                     ALL_TABLE_UAV_ENTRIES
                 } else {
                     let Some(dword) = (address.offset / 4).checked_add(u32::from(*first)) else {
@@ -2753,6 +2757,22 @@ mod table_uav_write_tests {
         note_table_uav_writes(&loaded(4), &layout, &scalar, &mut writes, &mut complete);
         assert!(complete);
         assert_eq!(writes, [TableUavWrite { slot: 4, entry: 2 }]);
+    }
+
+    #[test]
+    fn nonzero_root_table_range_base_keeps_table_broad() {
+        let mut param = table(6);
+        param.table_offset_dwords = 16;
+        let layout = [param];
+        let scalar = [((1, 2), Address { param: 0, offset: 128, dynamic: None })];
+        let mut writes = Vec::new();
+        let mut complete = true;
+        note_table_uav_writes(&loaded(0), &layout, &scalar, &mut writes, &mut complete);
+        assert!(complete);
+        assert_eq!(
+            writes,
+            [TableUavWrite { slot: 6, entry: ALL_TABLE_UAV_ENTRIES }]
+        );
     }
 
     #[test]
