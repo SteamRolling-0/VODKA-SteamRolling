@@ -17140,6 +17140,12 @@ mod int_image_load_tests {
             assert!(dxil_requires_native_fp16(&native));
             assert_ne!(widened, native, "native arithmetic should change the emitted DXIL");
         }
+
+        // FMA intentionally stays on the existing f32 path to preserve the
+        // title's two-rounding multiply-add behaviour.
+        let fma = [0xd74b_0000, 0x040e_0501];
+        let fused = emit_with_native_fp16(&fma, true);
+        assert!(!dxil_requires_native_fp16(&fused));
     }
 
 }
