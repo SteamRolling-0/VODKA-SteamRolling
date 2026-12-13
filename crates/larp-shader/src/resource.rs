@@ -46,6 +46,17 @@ pub struct MemoryWrite {
     pub bytes: u32,
 }
 
+/// A table UAV descriptor that a shader may write through. `entry` is a
+/// zero-based 32-byte descriptor index; u32::MAX means every used UAV entry
+/// of that root table, because its descriptor index is dynamic or unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableUavWrite {
+    pub slot: u8,
+    pub entry: u32,
+}
+
+pub const ALL_TABLE_UAV_ENTRIES: u32 = u32::MAX;
+
 fn write_bytes(data: Option<&Operand>) -> Option<u32> {
     let dwords = match data? {
         Operand::Scalar { dwords, .. } | Operand::Vector { dwords, .. } => *dwords,
@@ -144,6 +155,61 @@ fn note_root_descriptor_slots(source: &Source, layout: &[RootParam], slots: &mut
     }
 }
 
+/// Finds the table entry behind a descriptor store. A dynamic index is
+/// deliberately widened to every used UAV entry in that one root table.
+fn note_table_uav_writes(
+    source: &Source,
+    layout: &[RootParam],
+    scalar: &[(Site, Address)],
+    writes: &mut Vec<TableUavWrite>,
+    complete: &mut bool,
+) {
+    for leaf in source.leaves() {
+        let (slot, entry) = match leaf {
+            Source::Loaded { load, first } | Source::Fetched { load, first } => {
+                let Some((_, address)) = scalar.iter().find(|(site, _)| site == load) else {
+                    *complete = false;
+                    continue;
+                };
+                let Some(param) = layout.get(address.param) else {
+                    *complete = false;
+                    continue;
+                };
+                if param.root != RootType::Table {
+                    continue;
+                }
+                let entry = if address.dynamic.is_some() {
+                    ALL_TABLE_UAV_ENTRIES
+                } else {
+                    let Some(dword) = (address.offset / 4).checked_add(u32::from(*first)) else {
+                        *complete = false;
+                        continue;
+                    };
+                    dword / 8
+                };
+                (param.slot, entry)
+            }
+            Source::Built { address, .. } => {
+                let Some(param) = layout.get(address.param) else { continue };
+                if param.root != RootType::Table {
+                    continue;
+                }
+                let entry = if address.dynamic.is_some() {
+                    ALL_TABLE_UAV_ENTRIES
+                } else {
+                    address.offset / 32
+                };
+                (param.slot, entry)
+            }
+            _ => continue,
+        };
+        let write = TableUavWrite { slot, entry };
+        if !writes.contains(&write) {
+            writes.push(write);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     /// Image, buffer or `s_buffer_load` resource.
@@ -178,6 +244,10 @@ pub struct Resources {
     pub memory_writes: Vec<MemoryWrite>,
     /// False if a possible raw-address store could not be represented.
     pub memory_writes_complete: bool,
+    /// Root-table UAV descriptor entries that may be written.
+    pub table_uav_writes: Vec<TableUavWrite>,
+    /// False if a possible table descriptor write could not be classified.
+    pub table_uav_writes_complete: bool,
     /// Root descriptor slots that have at least one buffer store/atomic.
     pub root_uav_writes: Vec<u8>,
     /// False if a descriptor store could not be classified safely.
@@ -249,6 +319,7 @@ pub fn track(
     let t = Tracer::new(p, layout, stage, lanes)?;
     let mut out = Resources {
         memory_writes_complete: true,
+        table_uav_writes_complete: true,
         root_uav_writes_complete: true,
         params: p
             .inputs
@@ -282,6 +353,7 @@ pub fn track(
                 // store_flags() treats unknown instructions and indirect
                 // control flow conservatively; retain the broad fallback.
                 out.memory_writes_complete = false;
+                out.table_uav_writes_complete = false;
                 out.root_uav_writes_complete = false;
             }
             let mut first_lane = Vec::new();
@@ -307,6 +379,13 @@ pub fn track(
                     && (inst.name().contains("_store_") || inst.name().contains("atomic"))
                 {
                     note_root_descriptor_slots(&source, layout, &mut out.root_uav_writes);
+                    note_table_uav_writes(
+                        &source,
+                        layout,
+                        &out.scalar,
+                        &mut out.table_uav_writes,
+                        &mut out.table_uav_writes_complete,
+                    );
                 }
                 out.descriptors.push(Descriptor { site, role, source });
                 Ok(())
