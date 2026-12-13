@@ -967,6 +967,32 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// The non-final pieces left by final-range refreshes are fed immediately
+    /// into update_pieces; retain their grouping buffer between updates.
+    static UPDATE_FINAL_PIECES_SCRATCH: std::cell::RefCell<Vec<(usize, usize, (usize, usize))>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Adds the non-final portions of one gap, tagging each with its original gap.
+fn append_final_refresh_pieces(
+    out: &mut Vec<(usize, usize, (usize, usize))>,
+    gap: (usize, usize),
+    plain: Option<Vec<(usize, usize)>>,
+) -> bool {
+    match plain {
+        Some(plain) => {
+            out.extend(plain.into_iter().map(|(a, b)| (a, b, gap)));
+            true
+        }
+        None => {
+            out.push((gap.0, gap.1, gap));
+            false
+        }
+    }
+}
+
+
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -3490,45 +3516,47 @@ impl Shadow {
     /// [`Shadow::update_free`] does ([`Shadow::update_pieces`]). `None`
     /// (nothing done) if no final range meets a gap.
     fn update_final(&self, gaps: &[(usize, usize)]) -> Option<usize> {
-        let mut any = false;
-        let mut bytes = 0;
-        // The parts outside final ranges, each with its gap.
-        let mut pieces: Vec<(usize, usize, (usize, usize))> = Vec::new();
-        for &(from, to) in gaps {
-            let once = |a: usize, b: usize| {
-                #[cfg(feature = "diagnostics")]
-                crate::regions::why(a, b, crate::regions::Why::Final);
-                self.copy(a, b)
-            };
-            match crate::finals::refresh(&self.held, from, to, crate::finals::Path::Refresh, once) {
-                Some((plain, copied)) => {
-                    any = true;
-                    bytes += copied;
-                    pieces.extend(plain.into_iter().map(|(a, b)| (a, b, (from, to))));
+        UPDATE_FINAL_PIECES_SCRATCH.with(|cell| {
+            let mut pieces = cell.borrow_mut();
+            pieces.clear();
+            let mut any = false;
+            let mut bytes = 0;
+            for &(from, to) in gaps {
+                let once = |a: usize, b: usize| {
+                    #[cfg(feature = "diagnostics")]
+                    crate::regions::why(a, b, crate::regions::Why::Final);
+                    self.copy(a, b)
+                };
+                match crate::finals::refresh(&self.held, from, to, crate::finals::Path::Refresh, once) {
+                    Some((plain, copied)) => {
+                        any |= append_final_refresh_pieces(&mut pieces, (from, to), Some(plain));
+                        bytes += copied;
+                    }
+                    None => {
+                        append_final_refresh_pieces(&mut pieces, (from, to), None);
+                    }
                 }
-                None => pieces.push((from, to, (from, to))),
             }
-        }
-        if !any {
-            return None;
-        }
-        #[cfg(feature = "diagnostics")]
-        if crate::askwhy::on() {
-            let all: usize = gaps.iter().map(|g| g.1 - g.0).sum();
-            let plain: usize = pieces.iter().map(|p| p.1 - p.0).sum();
-            crate::askwhy::finals(all - plain);
-        }
-        Some(bytes + self.update_pieces(&pieces))
+            if !any {
+                if pieces.capacity() > 8192 {
+                    *pieces = Vec::new();
+                }
+                return None;
+            }
+            #[cfg(feature = "diagnostics")]
+            if crate::askwhy::on() {
+                let all: usize = gaps.iter().map(|g| g.1 - g.0).sum();
+                let plain: usize = pieces.iter().map(|p| p.1 - p.0).sum();
+                crate::askwhy::finals(all - plain);
+            }
+            let refreshed = self.update_pieces(&pieces);
+            if pieces.capacity() > 8192 {
+                *pieces = Vec::new();
+            }
+            Some(bytes + refreshed)
+        })
     }
 
-    /// Brings `pieces` (in order, apart; each with the gap of
-    /// [`Shadow::update`] it lies in) up to date as [`Shadow::update_free`]
-    /// does, where the rest of their gaps is final ranges just brought up
-    /// to date. The pieces of a gap whose pages meet are one asking of the
-    /// write watch or the guards; a final range that covers a whole page
-    /// between two pieces splits them, and its pages are not asked about. A
-    /// page is noted copied if its gap holds all of it that is in the copy:
-    /// the bytes of it outside the pieces are final and in the copy.
     fn update_pieces(&self, pieces: &[(usize, usize, (usize, usize))]) -> usize {
         let mut bytes = 0;
         let mut i = 0;
@@ -7212,5 +7240,21 @@ mod merge_under_writes_scratch_tests {
         changed_runs_into(&now, &now, &mut runs);
         assert!(runs.is_empty());
         assert!(runs.capacity() >= capacity);
+    }
+}
+
+#[cfg(test)]
+mod final_refresh_piece_tests {
+    use super::append_final_refresh_pieces;
+
+    #[test]
+    fn final_refresh_pieces_keep_their_parent_gap() {
+        let mut pieces = Vec::new();
+        assert!(append_final_refresh_pieces(&mut pieces, (100, 200), Some(vec![(100, 120), (150, 180)])));
+        assert!(!append_final_refresh_pieces(&mut pieces, (300, 400), None));
+        assert_eq!(
+            pieces,
+            vec![(100, 120, (100, 200)), (150, 180, (100, 200)), (300, 400, (300, 400))]
+        );
     }
 }
