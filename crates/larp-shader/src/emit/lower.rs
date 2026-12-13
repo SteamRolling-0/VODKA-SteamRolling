@@ -2829,6 +2829,10 @@ fn native_fp16_requested(value: Option<&str>) -> bool {
     )
 }
 
+fn native_fp16_enabled_for(supported: bool, requested: bool) -> bool {
+    supported && requested
+}
+
 /// Native half arithmetic is opt-in until the exact translated shader set
 /// has been exercised on each host driver. The selected device must also
 /// report D3D12_OPTIONS4.Native16BitShaderOpsSupported.
@@ -2838,17 +2842,19 @@ pub fn native_fp16_enabled() -> bool {
         return enabled;
     }
     static REQUESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    HOST_NATIVE_FP16.load(std::sync::atomic::Ordering::Relaxed)
-        && *REQUESTED.get_or_init(|| {
+    native_fp16_enabled_for(
+        HOST_NATIVE_FP16.load(std::sync::atomic::Ordering::Relaxed),
+        *REQUESTED.get_or_init(|| {
             std::env::var("LARP_FP16_FULL")
                 .ok()
                 .is_some_and(|value| native_fp16_requested(Some(&value)))
-        })
+        }),
+    )
 }
 
 #[cfg(test)]
 #[test]
-fn native_fp16_switch_is_opt_in_and_honours_overrides() {
+fn native_fp16_switch_is_opt_in_and_honours_capability() {
     assert!(!native_fp16_requested(None));
     for value in ["1", "on", "true", "yes"] {
         assert!(native_fp16_requested(Some(value)), "{value}");
@@ -2856,6 +2862,9 @@ fn native_fp16_switch_is_opt_in_and_honours_overrides() {
     for value in ["0", "off", "false", "no", "unexpected"] {
         assert!(!native_fp16_requested(Some(value)), "{value}");
     }
+    assert!(!native_fp16_enabled_for(false, true), "must not enable without D3D12 support");
+    assert!(!native_fp16_enabled_for(true, false), "must remain opt-in");
+    assert!(native_fp16_enabled_for(true, true));
 }
 
 /// Tells the translator whether the host GPU is AMD's (`VendorId == 0x1002`):
