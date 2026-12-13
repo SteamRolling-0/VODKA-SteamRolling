@@ -2718,6 +2718,111 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
 
 
 #[cfg(test)]
+mod table_uav_write_tests {
+    use super::*;
+
+    fn table(slot: u8) -> RootParam {
+        RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot,
+        }
+    }
+
+    fn loaded(first: u8) -> Source {
+        Source::Loaded { load: (1, 2), first }
+    }
+
+    #[test]
+    fn resolves_static_table_descriptor_entry() {
+        let layout = [table(4)];
+        let scalar = [((1, 2), Address { param: 0, offset: 64, dynamic: None })];
+        let mut writes = Vec::new();
+        let mut complete = true;
+        note_table_uav_writes(&loaded(0), &layout, &scalar, &mut writes, &mut complete);
+        assert!(complete);
+        assert_eq!(writes, [TableUavWrite { slot: 4, entry: 2 }]);
+    }
+
+    #[test]
+    fn resolves_second_half_of_a_descriptor_to_the_same_entry() {
+        let layout = [table(4)];
+        let scalar = [((1, 2), Address { param: 0, offset: 64, dynamic: None })];
+        let mut writes = Vec::new();
+        let mut complete = true;
+        note_table_uav_writes(&loaded(4), &layout, &scalar, &mut writes, &mut complete);
+        assert!(complete);
+        assert_eq!(writes, [TableUavWrite { slot: 4, entry: 2 }]);
+    }
+
+    #[test]
+    fn dynamic_descriptor_indices_widen_only_their_table() {
+        let layout = [table(4)];
+        let scalar = [((1, 2), Address { param: 0, offset: 64, dynamic: Some(Value(8)) })];
+        let mut writes = Vec::new();
+        let mut complete = true;
+        note_table_uav_writes(&loaded(0), &layout, &scalar, &mut writes, &mut complete);
+        assert!(complete);
+        assert_eq!(writes, [TableUavWrite { slot: 4, entry: ALL_TABLE_UAV_ENTRIES }]);
+    }
+
+    #[test]
+    fn root_descriptors_are_not_table_writes() {
+        let layout = [RootParam {
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 0,
+            user_data: 0,
+            slot: 3,
+        }];
+        let scalar = [((1, 2), Address { param: 0, offset: 64, dynamic: None })];
+        let mut writes = Vec::new();
+        let mut complete = true;
+        note_table_uav_writes(&loaded(0), &layout, &scalar, &mut writes, &mut complete);
+        assert!(complete);
+        assert!(writes.is_empty());
+    }
+
+    #[test]
+    fn unresolved_descriptor_load_disables_narrowing() {
+        let layout = [table(4)];
+        let mut writes = Vec::new();
+        let mut complete = true;
+        note_table_uav_writes(&loaded(0), &layout, &[], &mut writes, &mut complete);
+        assert!(!complete);
+        assert!(writes.is_empty());
+    }
+
+    #[test]
+    fn unions_table_sources_selected_by_control_flow() {
+        let layout = [table(4), table(7)];
+        let scalar = [
+            ((1, 2), Address { param: 0, offset: 64, dynamic: None }),
+            ((3, 4), Address { param: 1, offset: 96, dynamic: None }),
+        ];
+        let source = Source::Phi {
+            block: 5,
+            args: vec![
+                Source::Loaded { load: (1, 2), first: 0 },
+                Source::Loaded { load: (3, 4), first: 0 },
+            ],
+        };
+        let mut writes = Vec::new();
+        let mut complete = true;
+        note_table_uav_writes(&source, &layout, &scalar, &mut writes, &mut complete);
+        assert!(complete);
+        assert_eq!(writes, [
+            TableUavWrite { slot: 4, entry: 2 },
+            TableUavWrite { slot: 7, entry: 3 },
+        ]);
+    }
+}
+
+#[cfg(test)]
 mod root_uav_write_tests {
     use super::*;
 
