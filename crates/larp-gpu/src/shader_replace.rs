@@ -912,6 +912,8 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         // Replacement code has no translated-instruction write analysis.
         memory_writes: Vec::new(),
         memory_writes_complete: false,
+        root_uav_writes: Vec::new(),
+        root_uav_writes_complete: false,
     };
     for p in &native.layout {
         match p.root {
