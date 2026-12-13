@@ -757,12 +757,17 @@ fn insert_covered(covered: &mut std::collections::BTreeMap<usize, usize>, range:
         return;
     }
 
-    if let Some((&start, &end)) = covered.range(..=from).next_back()
-        && end >= from
-    {
-        from = start;
-        to = to.max(end);
-        covered.remove(&start);
+    if let Some((&start, &end)) = covered.range(..=from).next_back() {
+        // Most repeated views are wholly inside an already snapshotted span.
+        // Keep that hot case allocation-free.
+        if end >= to {
+            return;
+        }
+        if end >= from {
+            from = start;
+            to = to.max(end);
+            covered.remove(&start);
+        }
     }
 
     loop {
@@ -7399,6 +7404,12 @@ mod pending_coverage_tests {
         for range in [(100, 200), (300, 400), (150, 350), (400, 450), (10, 20)] {
             insert_covered(&mut covered, range);
         }
+        assert_eq!(
+            covered.iter().map(|(&a, &b)| (a, b)).collect::<Vec<_>>(),
+            vec![(10, 20), (100, 450)]
+        );
+        // A contained view must not split or replace the existing coverage.
+        insert_covered(&mut covered, (200, 250));
         assert_eq!(
             covered.into_iter().collect::<Vec<_>>(),
             vec![(10, 20), (100, 450)]
