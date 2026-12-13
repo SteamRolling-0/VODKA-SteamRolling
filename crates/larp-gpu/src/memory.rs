@@ -602,12 +602,12 @@ pub(crate) fn ready(
             m.name(u64::from(c) << 8);
         }
     }
-    let key = std::ptr::from_ref(heap) as usize;
-    if !m.heaps.contains_key(&key) {
+    let heap_key = std::ptr::from_ref(heap) as usize;
+    if !m.heaps.contains_key(&heap_key) {
         // Held for the heap's life: not given back with a list's slots.
         let base = heap.dynamic(COPIES + 1)?;
         heap.null_raw_uav_at(base);
-        m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
+        m.heaps.insert(heap_key, HeapRun { base, shown: Vec::new(), handed: 0 });
     }
     const READ: usize = usize::MAX - 0x6d;
     let first_read = list.first_use(READ);
@@ -684,7 +684,7 @@ pub(crate) fn ready(
     }
     // Publish slots for any exact-write pages just mapped above.
     let (handed, copies) = (m.handed, &m.copies);
-    let run = m.heaps.get_mut(&key)?;
+    let run = m.heaps.get_mut(&heap_key)?;
     if run.handed != handed {
         run.shown.resize(copies.len(), 0);
         for (n, c) in copies.iter().enumerate() {
