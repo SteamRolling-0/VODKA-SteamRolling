@@ -143,6 +143,12 @@ impl Source {
     }
 }
 
+/// Whether a resource descriptor instruction can modify the resource.
+/// Image opcodes use `image_store` (without the `_store_` infix used by
+/// buffer opcodes), so match the operation family rather than that spelling.
+fn is_resource_write_opcode(name: &str) -> bool {
+    name.contains("store") || name.contains("atomic")
+}
 /// Adds every root-descriptor parameter that can supply a stored resource.
 /// Phi/select/lane alternatives are all included: this is a safe superset.
 fn note_root_descriptor_slots(source: &Source, layout: &[RootParam], slots: &mut Vec<u8>) {
@@ -376,9 +382,7 @@ pub fn track(
                 {
                     offset.push((v, load));
                 }
-                if role == Role::Resource
-                    && (inst.name().contains("_store_") || inst.name().contains("atomic"))
-                {
+                if role == Role::Resource && is_resource_write_opcode(inst.name()) {
                     note_root_descriptor_slots(&source, layout, &mut out.root_uav_writes);
                     note_table_uav_writes(
                         &source,
@@ -2721,6 +2725,29 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
 #[cfg(test)]
 mod table_uav_write_tests {
     use super::*;
+
+    #[test]
+    fn recognizes_buffer_and_image_resource_write_opcodes() {
+        for name in [
+            "buffer_store_dword",
+            "buffer_store_format_d16",
+            "image_store",
+            "image_store_mip",
+            "buffer_atomic_add",
+            "image_atomic_add",
+            "flat_atomic_add",
+        ] {
+            assert!(is_resource_write_opcode(name), "{name}");
+        }
+        for name in [
+            "buffer_load_dword",
+            "image_load",
+            "image_sample",
+            "s_buffer_load_dword",
+        ] {
+            assert!(!is_resource_write_opcode(name), "{name}");
+        }
+    }
 
     fn table(slot: u8) -> RootParam {
         RootParam {
