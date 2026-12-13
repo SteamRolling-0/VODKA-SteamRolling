@@ -602,6 +602,19 @@ pub(crate) fn ready(
             m.name(u64::from(c) << 8);
         }
     }
+    // Exact stores can point outside the root view's first 4 MiB window.
+    // Map them before refreshing: existing numbered pages must retain the
+    // same read-before-write freshness guarantees as the conservative path.
+    if let Some(ranges) = precise_writes {
+        for &(start, end) in ranges {
+            let mut at = start;
+            while at < end {
+                let _ = m.map(at);
+                let page_end = (at / PAGE + 1) * PAGE;
+                at = end.min(page_end);
+            }
+        }
+    }
     let heap_key = std::ptr::from_ref(heap) as usize;
     if !m.heaps.contains_key(&heap_key) {
         // Held for the heap's life: not given back with a list's slots.
@@ -609,6 +622,29 @@ pub(crate) fn ready(
         heap.null_raw_uav_at(base);
         m.heaps.insert(heap_key, HeapRun { base, shown: Vec::new(), handed: 0 });
     }
+    // Publish slots for any exact-write pages just mapped above.
+    let (handed, copies) = (m.handed, &m.copies);
+    let run = m.heaps.get_mut(&heap_key)?;
+    if run.handed != handed {
+        run.shown.resize(copies.len(), 0);
+        for (n, c) in copies.iter().enumerate() {
+            let id = c.as_ref().map_or(0, |c| c.id);
+            if run.shown[n] == id {
+                continue;
+            }
+            match c {
+                Some(c) => {
+                    let (_, len) = c.span();
+                    let at = c.section.map_or(0, |s| s.0);
+                    heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
+                }
+                None => heap.null_raw_uav_at(run.base + 1 + n as u32),
+            }
+            run.shown[n] = id;
+        }
+        run.handed = handed;
+    }
+    let base = run.base;
     const READ: usize = usize::MAX - 0x6d;
     let first_read = list.first_use(READ);
     // Each copy once per list, whichever list numbered it. The title records
@@ -670,41 +706,6 @@ pub(crate) fn ready(
             }
         }
     }
-    // Exact stores can point outside the root view's first 4 MiB window.
-    // Map them after the read refresh: write-only copies need no CPU refresh.
-    if let Some(ranges) = precise_writes {
-        for &(start, end) in ranges {
-            let mut at = start;
-            while at < end {
-                let _ = m.map(at);
-                let page_end = (at / PAGE + 1) * PAGE;
-                at = end.min(page_end);
-            }
-        }
-    }
-    // Publish slots for any exact-write pages just mapped above.
-    let (handed, copies) = (m.handed, &m.copies);
-    let run = m.heaps.get_mut(&heap_key)?;
-    if run.handed != handed {
-        run.shown.resize(copies.len(), 0);
-        for (n, c) in copies.iter().enumerate() {
-            let id = c.as_ref().map_or(0, |c| c.id);
-            if run.shown[n] == id {
-                continue;
-            }
-            match c {
-                Some(c) => {
-                    let (_, len) = c.span();
-                    let at = c.section.map_or(0, |s| s.0);
-                    heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
-                }
-                None => heap.null_raw_uav_at(run.base + 1 + n as u32),
-            }
-            run.shown[n] = id;
-        }
-        run.handed = handed;
-    }
-    let base = run.base;
     // Precise ranges are processed on every dispatch: a command list may
     // contain several dispatches with different root descriptor addresses.
     if let Some(ranges) = precise_writes {
