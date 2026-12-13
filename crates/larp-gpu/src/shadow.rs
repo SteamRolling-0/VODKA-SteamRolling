@@ -3591,6 +3591,9 @@ impl Shadow {
                             add(C::Checked, (to - from) as u64);
                             add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
                         }
+                        if marks.capacity() > 65536 {
+                            *marks = Vec::new();
+                        }
                         return Some(copied);
                     }
                     marks.clear();
@@ -3642,7 +3645,10 @@ impl Shadow {
                     Some(copied)
                 });
                 if let Some(copied) = copied {
-                    return Some(copied);
+                    if marks.capacity() > 65536 {
+                            *marks = Vec::new();
+                        }
+                        return Some(copied);
                 }
 
                 marks.clear();
@@ -3671,9 +3677,16 @@ impl Shadow {
                         add(C::Checked, (to - from) as u64);
                         add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
                     }
-                    return Some(copied);
+                    if marks.capacity() > 65536 {
+                            *marks = Vec::new();
+                        }
+                        return Some(copied);
                 }
                 self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+                marks.clear();
+                if marks.capacity() > 65536 {
+                    *marks = Vec::new();
+                }
                 None
             });
             if let Some(copied) = copied {
