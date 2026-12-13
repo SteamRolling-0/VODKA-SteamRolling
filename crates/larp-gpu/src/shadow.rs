@@ -728,16 +728,20 @@ impl Pending {
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&(usize, usize)) -> bool) {
+        let mut removed = false;
         let (set, closed) = (&mut self.set, &mut self.closed);
         self.list.retain(|r| {
             let kept = keep(r);
             if !kept {
+                removed = true;
                 set.remove(r);
                 closed.remove(r);
             }
             kept
         });
-        self.rebuild_covered();
+        if removed {
+            self.rebuild_covered();
+        }
     }
 
     /// Whether `range` is declared only as closed ([`Shadow::closing`]).
