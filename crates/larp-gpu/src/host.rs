@@ -7318,6 +7318,9 @@ fn hand_back(back: &[Declared]) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(*from, to - from, written);
         }
+        // Keep the vector capacity, but release the shadow references before
+        // this submission finishes its copy-back phase.
+        work.clear();
     });
     for (shadow, declared) in back {
         shadow.copy_back_done(declared);
