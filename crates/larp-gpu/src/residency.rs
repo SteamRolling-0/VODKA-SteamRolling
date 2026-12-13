@@ -128,8 +128,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     true
 }
 
-/// Takes the entries whose fence came out of the table, their fences back
-/// for the next enqueues.
+/// Retires resources whose value has completed on the shared paging fence.
 fn prune(p: &mut Paging, fence: &ID3D12Fence, retired: &mut Vec<ID3D12Resource>) {
     // SAFETY: a plain query (`u64::MAX` once the device is removed).
     let completed = unsafe { fence.GetCompletedValue() };
@@ -155,6 +154,10 @@ pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12C
     unsafe { queue.ExecuteCommandLists(lists) };
 }
 
+fn next_queue_wait(last_waited: u64, pending: impl Iterator<Item = u64>) -> Option<u64> {
+    pending.max().filter(|&latest| latest > last_waited)
+}
+
 fn gate(queue: &ID3D12CommandQueue) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
@@ -165,30 +168,26 @@ fn gate(queue: &ID3D12CommandQueue) {
     let mut p = paging();
     let Some(fence) = p.fence.clone() else { return };
     prune(&mut p, &fence, &mut retired);
-    let latest = p.pending.iter().map(|e| e.value).max();
-    if let Some(value) = latest {
-        let waited = p.waited.iter_mut().find(|(queue_key, _)| *queue_key == key);
-        let last = waited.map_or(0, |(_, last)| *last);
-        if last < value {
-            // One wait for the newest value covers every earlier enqueue on
-            // this ordered paging fence, including all textures in this batch.
-            // SAFETY: our queue and the shared fence of our device.
-            match unsafe { queue.Wait(&fence, value) } {
-                Ok(()) => {
-                    if let Some((_, last)) = waited {
-                        *last = value;
-                    } else {
-                        p.waited.push((key, value));
-                    }
-                    ASYNC_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+    let last = p.waited.iter().find(|(queue_key, _)| *queue_key == key).map_or(0, |(_, value)| *value);
+    if let Some(value) = next_queue_wait(last, p.pending.iter().map(|e| e.value)) {
+        // One wait for the newest value covers every earlier enqueue on
+        // this ordered paging fence, including all textures in this batch.
+        // SAFETY: our queue and the shared fence of our device.
+        match unsafe { queue.Wait(&fence, value) } {
+            Ok(()) => {
+                if let Some((_, waited)) = p.waited.iter_mut().find(|(queue_key, _)| *queue_key == key) {
+                    *waited = value;
+                } else {
+                    p.waited.push((key, value));
                 }
-                Err(err) => {
-                    // Never submit a reference to memory that is still being paged in.
-                    fallback = Some((fence.clone(), value));
-                    static SAID: AtomicBool = AtomicBool::new(false);
-                    if !SAID.swap(true, Ordering::Relaxed) {
-                        tracing::warn!(error = %err, "residency: a queue could not be told to wait for a texture's residency (said once)");
-                    }
+                ASYNC_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) => {
+                // Never submit a reference to memory that is still being paged in.
+                fallback = Some((fence.clone(), value));
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(error = %err, "residency: a queue could not be told to wait for a texture's residency (said once)");
                 }
             }
         }
@@ -196,6 +195,19 @@ fn gate(queue: &ID3D12CommandQueue) {
     drop(p);
     if let Some((fence, value)) = fallback {
         wait_for(&fence, value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_queue_wait;
+
+    #[test]
+    fn one_newest_wait_covers_all_earlier_residency_enqueues() {
+        assert_eq!(next_queue_wait(0, [1, 2, 3, 4].into_iter()), Some(4));
+        assert_eq!(next_queue_wait(2, [1, 3, 4].into_iter()), Some(4));
+        assert_eq!(next_queue_wait(4, [1, 2, 3, 4].into_iter()), None);
+        assert_eq!(next_queue_wait(0, std::iter::empty()), None);
     }
 }
 
