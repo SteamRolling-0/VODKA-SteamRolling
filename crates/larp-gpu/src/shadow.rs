@@ -2898,7 +2898,15 @@ impl Shadow {
     /// union of a submission's ranges, each byte once, then calls
     /// [`Shadow::copy_back_done`]. `found` is the pieces of the range that
     /// differ from the snapshot, found beforehand ([`find_all`]).
-    pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Vec<(usize, usize)>) -> usize {
+    pub(crate) fn copy_back_with(
+        &self,
+        address: usize,
+        len: usize,
+        found: Vec<(usize, usize)>,
+        title: &mut Vec<u8>,
+        runs: &mut Vec<(usize, usize)>,
+        failed: &mut Vec<(usize, usize)>,
+    ) -> usize {
         let _zone = larp_tracy::zone!("what shaders wrote: copy back");
         // (Memory the GPU owns has no declared ranges to put back.)
         if self.owned {
@@ -2928,20 +2936,20 @@ impl Shadow {
             // Sized to each stretch read (`back_piece`): a zeroed 64 KiB per
             // range, most of whose ranges differ nowhere, was most of the
             // work for small ranges.
-            let (mut title, mut runs) = (Vec::new(), Vec::new());
             for (at, n) in differing {
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                 let old = &before[at - from..at - from + n];
                 let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
-                let Some(first) = back_piece(host, old, &mut title, &mut runs, read) else {
+                let Some(first) = back_piece(host, old, title, runs, read) else {
                     continue;
                 };
                 // Only the runs the GPU changed ([`merge_piece`]). The last
                 // landing of the range: a run not stored stays in the copy
                 // alone, as where title memory is not there to read.
-                written += store_runs(start + at + first, &title, &runs, &mut Vec::new());
+                failed.clear();
+                written += store_runs(start + at + first, title, runs, failed);
             }
             // Our write shows as a title write at the copy's next refresh,
             // which copies those pages once more (some dozens of MB a

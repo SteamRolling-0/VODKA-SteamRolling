@@ -7277,6 +7277,16 @@ fn read_backs(list: &HostList) {
 
 /// After the card ran what declared `back`: what shaders wrote there goes
 /// into title memory, and the ranges are done with.
+#[derive(Default)]
+struct HandBackScratch {
+    work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    sorted: Vec<(usize, usize)>,
+    spans: Vec<(usize, usize)>,
+    title: Vec<u8>,
+    runs: Vec<(usize, usize)>,
+    failed: Vec<(usize, usize)>,
+}
+
 fn hand_back(back: &[Declared]) {
     let _zone = larp_tracy::zone!("hand back what shaders wrote");
     // Every range first (the pieces that differ, found on several threads),
@@ -7286,34 +7296,46 @@ fn hand_back(back: &[Declared]) {
     // (0.3-0.5 s) for the few MB shaders wrote. Only ranges that overlap or
     // touch are joined: what lies between two was not given to shaders
     // (the snapshot does not hold it).
-    let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-    for (shadow, declared) in back {
-        if shadow.carded() {
-            // Done before (`Host::card_back`).
-            continue;
-        }
-        let mut sorted = declared.clone();
-        sorted.sort_unstable();
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-        for (from, to) in sorted {
-            match spans.last_mut() {
-                Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                _ => spans.push((from, to)),
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<HandBackScratch> =
+            std::cell::RefCell::new(HandBackScratch::default());
+    }
+    SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let HandBackScratch { work, sorted, spans, title, runs, failed } = &mut *scratch;
+        work.clear();
+        for (shadow, declared) in back {
+            if shadow.carded() {
+                // Done before (`Host::card_back`).
+                continue;
             }
+            sorted.clear();
+            sorted.extend(declared.iter().copied());
+            sorted.sort_unstable();
+            spans.clear();
+            for &(from, to) in sorted.iter() {
+                match spans.last_mut() {
+                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                    _ => spans.push((from, to)),
+                }
+            }
+            work.extend(spans.iter().map(|&(from, to)| (shadow.clone(), from, to)));
         }
-        work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
-    }
-    #[cfg(feature = "diagnostics")]
-    let scanning = std::time::Instant::now();
-    let found = crate::shadow::find_all(&work);
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
-    for ((shadow, from, to), found) in work.iter().zip(found) {
-        let written = shadow.copy_back_with(*from, to - from, found);
-        COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
-        crate::copystat::compared(*from, to - from, written);
-    }
+        let scanning = std::time::Instant::now();
+        let found = crate::shadow::find_all(work);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
+        for ((shadow, from, to), found) in work.iter().zip(found) {
+            let written = shadow.copy_back_with(*from, to - from, found, title, runs, failed);
+            COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::compared(*from, to - from, written);
+        }
+        // Keep the vector capacity, but release the shadow references before
+        // this submission finishes its copy-back phase.
+        work.clear();
+    });
     for (shadow, declared) in back {
         shadow.copy_back_done(declared);
     }
