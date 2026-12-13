@@ -7049,7 +7049,7 @@ impl State {
                         built.bytes.push(k);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
-                    None => self.list_entry(list, title, host, heap_key, staged_here, entry_kind(e), reads.has(k), kept, decoded)?,
+                    None => self.list_entry(list, title, host, heap_key, staged_here, entry_kind(e), reads.has(k), reads.writes(k), kept, decoded)?,
                 };
                 changed |= built.write_entry(i, layout, record, &entry);
             }
@@ -7091,7 +7091,7 @@ impl State {
                     own => Some((own, *word)),
                 };
                 let decoded = crate::descriptor::record_from_words(bind_record(captured, table, in_heap, i, k));
-                let entry = self.list_entry(list, title(k), host, heap_key, staged_here, entry_kind(*e), reads.has(k), kept, decoded);
+                let entry = self.list_entry(list, title(k), host, heap_key, staged_here, entry_kind(*e), reads.has(k), reads.writes(k), kept, decoded);
                 let Some(entry) = entry else {
                     built.made = false;
                     return None;
@@ -7225,7 +7225,7 @@ impl State {
             bytes_word(list, host, handle)
         } else {
             let decoded = title.and_then(|_| crate::descriptor::record_from_words(crate::descriptor::record_words(handle)));
-            self.list_entry(list, title, host, heap_key, staged_here, entry_kind(old), false, None, decoded)
+            self.list_entry(list, title, host, heap_key, staged_here, entry_kind(old), false, None, None, decoded)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -7451,6 +7451,7 @@ impl State {
         staged_here: bool,
         kind: ResourceType,
         read: bool,
+        writes: Option<bool>,
         kept: Option<(Own, u32)>,
         decoded: Option<DecodedRecord>,
     ) -> Option<Entry> {
@@ -7508,7 +7509,7 @@ impl State {
         // What follows a view's slot: its memory made readable if the stage
         // reads the entry.
         let after = |view: &View, staged: Option<&stage::Taken>| {
-            if read { readable(list, kind, view, staged) } else { None }
+            if read { readable(list, kind, view, staged, writes) } else { None }
         };
         // A buffer view the stage reads left null: counted by why for the
         // stage's program (`crate::nullviews`).
@@ -8762,6 +8763,7 @@ fn readable(
     kind: ResourceType,
     view: &View,
     staged: Option<&crate::descriptor::stage::Taken>,
+    writes: Option<bool>,
 ) -> Option<Steady> {
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
@@ -8848,7 +8850,8 @@ fn readable(
         // Shaders' writes through it stay in the buffer, with nothing to
         // declare: the fed heap. Through any other copy they are declared at
         // every use.
-        let declared = kind == ResourceType::Uav && !shadow.writes_stay();
+        let gpu_writes = writes.unwrap_or_else(|| STORES.get());
+        let declared = kind == ResourceType::Uav && gpu_writes && !shadow.writes_stay();
         if shadow.only_held() {
             let _first = shadow.owned_use(list, address, len, Ask::sized(who, len));
             steady = match (shadow.uploaded(), declared) {
@@ -8876,11 +8879,11 @@ fn readable(
         #[cfg(feature = "diagnostics")]
         drawstat::add(drawstat::UNORDERED_DECLARED, u64::from(declared));
         if kind == ResourceType::Uav {
-            // A shader that cannot store to buffers leaves the range as
+            // A shader that cannot store to this view leaves its range as
             // the title has it: nothing to find afterwards.
-            if STORES.get() {
+            if gpu_writes {
                 shadow.gpu_writes(list, address, len);
-            } else {
+            } else if writes.is_none() {
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
