@@ -2756,6 +2756,36 @@ mod table_uav_write_tests {
     }
 
     #[test]
+    fn fetched_static_descriptor_entry_is_resolved() {
+        let layout = [table(6)];
+        let scalar = [((1, 2), Address { param: 0, offset: 128, dynamic: None })];
+        let source = Source::Fetched { load: (1, 2), first: 8 };
+        let mut writes = Vec::new();
+        let mut complete = true;
+        note_table_uav_writes(&source, &layout, &scalar, &mut writes, &mut complete);
+        assert!(complete);
+        assert_eq!(writes, [TableUavWrite { slot: 6, entry: 5 }]);
+    }
+
+    #[test]
+    fn descriptor_built_from_table_base_uses_broad_table_fallback() {
+        let layout = [table(6)];
+        let source = Source::Built {
+            address: Address { param: 0, offset: 64, dynamic: None },
+            bits: 0,
+            words: [0; 2],
+        };
+        let mut writes = Vec::new();
+        let mut complete = true;
+        note_table_uav_writes(&source, &layout, &[], &mut writes, &mut complete);
+        assert!(complete);
+        assert_eq!(
+            writes,
+            [TableUavWrite { slot: 6, entry: ALL_TABLE_UAV_ENTRIES }]
+        );
+    }
+
+    #[test]
     fn dynamic_descriptor_indices_widen_only_their_table() {
         let layout = [table(4)];
         let scalar = [((1, 2), Address { param: 0, offset: 64, dynamic: Some(Value(8)) })];
