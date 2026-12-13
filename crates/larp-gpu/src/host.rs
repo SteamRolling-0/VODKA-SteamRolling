@@ -10069,7 +10069,7 @@ impl Host {
         scratch.ranges.clear();
         scratch.copy_ranges.clear();
         {
-            let flights: Vec<&Flight> = items
+            let flights: smallvec::SmallVec<[&Flight; 8]> = items
                 .iter()
                 .filter_map(|l| match l {
                     Late::Run(flight) => Some(flight),
@@ -10096,7 +10096,7 @@ impl Host {
                         last_notes(&runs)
                     ));
                 }
-                let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
+                let plans: smallvec::SmallVec<[&CardPlan; 8]> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
                 scratch.recycle_back();
                 for flight in &flights {
