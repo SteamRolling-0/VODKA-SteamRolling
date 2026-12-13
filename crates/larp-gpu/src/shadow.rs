@@ -656,6 +656,10 @@ struct Pending {
     list: Vec<(usize, usize)>,
     set: std::collections::HashSet<(usize, usize)>,
     closed: std::collections::HashSet<(usize, usize)>,
+    /// Reused by overlapping shader-write declarations; these are scratch,
+    /// not part of the ranges visible through Pending's slice interface.
+    parts: Vec<(usize, usize)>,
+    spare: Vec<(usize, usize)>,
 }
 
 impl Pending {
@@ -2801,8 +2805,11 @@ impl Shadow {
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
         let first = self.inside(address, len);
-        let mut parts = Vec::new();
-        let mut spare = Vec::new();
+        // A title can declare thousands of overlapping views per frame.
+        // Keep the two interval-work vectors with this copy instead of
+        // allocating fresh empty vectors for every declaration.
+        let mut parts = std::mem::take(&mut pending.parts);
+        let mut spare = std::mem::take(&mut pending.spare);
         let mut split = false;
         for &(a, e) in pending.iter() {
             // (Most declared ranges lie elsewhere in the copy. A closed
@@ -2866,10 +2873,15 @@ impl Shadow {
         let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
         let data = self.data as usize;
         if split {
-            snaps.extend(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, at + from, to - from)));
+            snaps.extend(parts.iter().copied().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, at + from, to - from)));
         } else if first.0 < first.1 {
             snaps.push((data + first.0, at + first.0, first.1 - first.0));
         }
+        drop(snaps);
+        parts.clear();
+        spare.clear();
+        pending.parts = parts;
+        pending.spare = spare;
     }
 
     /// After the submission ran: copies the bytes its shaders wrote back
