@@ -798,7 +798,9 @@ fn query_write_watch_locked(
             return true;
         }
         let gran = granularity as usize;
-        dedup.reserve(count.saturating_sub(dedup.capacity()));
+        if dedup.capacity() < count {
+            dedup.reserve(count - dedup.len());
+        }
         for &at in &found[..count] {
             let page = at / PAGE;
             let bit = if gran >= PAGE {
