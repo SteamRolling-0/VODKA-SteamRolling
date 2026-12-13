@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
 use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
-use larp_shader::resource::RootIndexedView;
+use larp_shader::resource::{MemoryWrite, RootIndexedView};
 use larp_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
@@ -441,8 +441,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         self.id
     }
     fn version(&self) -> u32 {
-        // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+        // Version 2 adds exact raw-address write-footprint metadata.
+        3
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -504,7 +504,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -615,6 +615,16 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.memory_writes.len() as u32);
+    for write in &s.memory_writes {
+        word(&mut out, write.site.0 as u32);
+        word(&mut out, write.site.1 as u32);
+        word(&mut out, write.slot.map_or(u32::MAX, u32::from));
+        word(&mut out, write.offset);
+        word(&mut out, u32::from(write.dynamic));
+        word(&mut out, write.bytes);
+    }
+    word(&mut out, u32::from(s.memory_writes_complete));
     out
 }
 
@@ -700,6 +710,28 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut memory_writes = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        let site = (r.word()? as usize, r.word()? as usize);
+        let slot = match r.word()? {
+            u32::MAX => None,
+            value => Some(u8::try_from(value).ok()?),
+        };
+        let offset = r.word()?;
+        let dynamic = match r.word()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let bytes = r.word()?;
+        memory_writes.push(MemoryWrite { site, slot, offset, dynamic, bytes });
+    }
+    let memory_writes_complete = match r.word()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -715,10 +747,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
-        // The cache format predates raw-address write analysis. Without the
-        // original shader analysis, retain conservative write tracking.
-        memory_writes: Vec::new(),
-        memory_writes_complete: false,
+        memory_writes,
+        memory_writes_complete,
     })
 }
 
