@@ -1937,6 +1937,17 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// submissions running at the drop have finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 3;
 
+/// Retire the completed, sufficiently old prefix of the dropped-texture queue.
+/// Entries are appended under the MIPS lock with nondecreasing submission and
+/// frame counters, so a later entry can never expire before an earlier one.
+fn retire_going(going: &mut VecDeque<(u64, u64, u64)>, finished: u64, frame: u64) {
+    while going.front().is_some_and(|&(started, at, _)| {
+        finished >= started && frame.saturating_sub(at) >= GOING_FRAMES
+    }) {
+        going.pop_front();
+    }
+}
+
 /// A texture of the store.
 struct Stored {
     hosted: Arc<Hosted>,
@@ -2058,7 +2069,7 @@ impl Store {
         }
         self.looked = Some(frame);
         let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        retire_going(&mut self.going, finished, frame);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
@@ -2067,11 +2078,13 @@ impl Store {
         };
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
+        // Only sum the bytes waiting to retire when pressure actually needs
+        // them; the common no-pressure frame avoids another queue traversal.
+        let going: u64 = self.going.iter().map(|entry| entry.2).sum();
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
@@ -3650,6 +3663,44 @@ mod row_tests {
         assert!(why.starts_with(PREMISE_NAMES[UNKNOWN]), "{why}");
         assert!(why.contains("0x1234"), "{why}");
         assert!(level_image(0x1234, 0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod going_tests {
+    use super::retire_going;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn retires_only_the_prefix_that_is_both_finished_and_old_enough() {
+        let mut going = VecDeque::from([
+            (2, 1, 100),
+            (4, 2, 200),
+            (5, 3, 300),
+        ]);
+
+        retire_going(&mut going, 2, 4);
+        assert_eq!(going, VecDeque::from([(4, 2, 200), (5, 3, 300)]));
+
+        retire_going(&mut going, 4, 5);
+        assert_eq!(going, VecDeque::from([(5, 3, 300)]));
+
+        retire_going(&mut going, 5, 6);
+        assert!(going.is_empty());
+    }
+
+    #[test]
+    fn a_recent_oldest_entry_keeps_newer_entries_queued() {
+        let mut going = VecDeque::from([
+            (1, 10, 100),
+            (1, 11, 200),
+        ]);
+
+        retire_going(&mut going, 1, 12);
+        assert_eq!(going, VecDeque::from([(1, 10, 100), (1, 11, 200)]));
+
+        retire_going(&mut going, 1, 13);
+        assert_eq!(going, VecDeque::from([(1, 11, 200)]));
     }
 }
 
