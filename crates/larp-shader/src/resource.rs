@@ -132,6 +132,35 @@ impl Source {
     }
 }
 
+/// The GFX10 opcode names differ between buffer and image stores:
+/// buffer stores contain "_store_", while image stores end in "_store".
+/// Matching "store" (and all atomic variants) covers both families.
+fn is_store_or_atomic(name: &str) -> bool {
+    name.contains("store") || name.contains("atomic")
+}
+
+#[cfg(test)]
+mod store_name_tests {
+    use super::is_store_or_atomic;
+
+    #[test]
+    fn recognises_buffer_image_and_atomic_store_names() {
+        for name in [
+            "buffer_store_dword",
+            "s_buffer_store_dword",
+            "image_store",
+            "image_store_mip",
+            "image_atomic_swap",
+            "flat_atomic_cmpswap",
+        ] {
+            assert!(is_store_or_atomic(name), "{name}");
+        }
+        for name in ["buffer_load_dword", "image_load", "s_load_dword"] {
+            assert!(!is_store_or_atomic(name), "{name}");
+        }
+    }
+}
+
 /// Adds every root-descriptor parameter that can supply a stored resource.
 /// Phi/select/lane alternatives are all included: this is a safe superset.
 fn note_root_descriptor_slots(source: &Source, layout: &[RootParam], slots: &mut Vec<u8>) {
@@ -303,8 +332,7 @@ pub fn track(
                 {
                     offset.push((v, load));
                 }
-                if role == Role::Resource
-                    && (inst.name().contains("_store_") || inst.name().contains("atomic"))
+                if role == Role::Resource && is_store_or_atomic(inst.name())
                 {
                     note_root_descriptor_slots(&source, layout, &mut out.root_uav_writes);
                 }
