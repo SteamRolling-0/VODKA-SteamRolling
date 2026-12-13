@@ -17109,6 +17109,39 @@ mod int_image_load_tests {
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
     }
+
+    fn dxil_requires_native_fp16(dxil: &[u8]) -> bool {
+        let container = crate::dxbc::Container::parse(dxil).expect("DXIL container");
+        let features = container
+            .part(crate::dxbc::FourCC(*b"SFI0"))
+            .expect("SFI0 feature part");
+        u64::from_le_bytes(features.data.try_into().expect("eight-byte SFI0")) & 0x4_0000 != 0
+    }
+
+    fn emit_with_native_fp16(body: &[u32], enabled: bool) -> Vec<u8> {
+        let old = super::TEST_NATIVE_FP16.replace(Some(enabled));
+        let native = image_program(body);
+        let program = ir::build(&native.code, native.wave64, native.vgprs).expect("IR build");
+        let dxil = emit_program(&native, &program);
+        super::TEST_NATIVE_FP16.set(old);
+        dxil
+    }
+
+    #[test]
+    fn native_fp16_scalar_and_packed_add_require_the_feature_flag() {
+        // v_add_f16 v0, v1, v2; inputs v1/v2 are initialized by image_program.
+        let scalar = [vop2(0x32, 0, 2, 257)];
+        // v_pk_add_f16 v0, v1, v2 (op_sel_hi:[1,1]).
+        let packed = [0xcc0f_0000, 0x1802_0501];
+        for body in [&scalar[..], &packed[..]] {
+            let widened = emit_with_native_fp16(body, false);
+            let native = emit_with_native_fp16(body, true);
+            assert!(!dxil_requires_native_fp16(&widened));
+            assert!(dxil_requires_native_fp16(&native));
+            assert_ne!(widened, native, "native arithmetic should change the emitted DXIL");
+        }
+    }
+
 }
 
 #[cfg(test)]
