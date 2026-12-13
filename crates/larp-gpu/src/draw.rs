@@ -4390,8 +4390,8 @@ impl State {
                 // A shader that stores only through its views declares no copy of title memory
                 // by address written (every one was, each list: GBs a frame compared on the
                 // CPU).
-                let writes = writes && t.stores_by_address;
-                let Some(ready) = self.memory_ready(list, compute, writes, &t.host, !t.replaced) else {
+                let memory_writes = writes && t.stores_by_address;
+                let Some(ready) = self.memory_ready(list, compute, memory_writes, &t.host, !t.replaced) else {
                     self.scratch.made = made;
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
                     return false;
