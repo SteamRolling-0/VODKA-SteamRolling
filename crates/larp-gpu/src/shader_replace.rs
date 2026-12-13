@@ -914,6 +914,8 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         memory_writes_complete: false,
         root_uav_writes: Vec::new(),
         root_uav_writes_complete: false,
+        table_uav_writes: Vec::new(),
+        table_uav_writes_complete: false,
     };
     for p in &native.layout {
         match p.root {

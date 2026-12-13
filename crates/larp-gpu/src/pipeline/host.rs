@@ -607,6 +607,8 @@ pub(crate) struct TablePlan {
     /// The entries it names, a bit each (entry k: bit k % 64 of word
     /// k / 64): what a bind tests a list's owed entries against.
     pub(crate) named_bits: Vec<u64>,
+    /// Exact table entries written by this stage; None means broad fallback.
+    pub(crate) write_bits: Option<Vec<u64>>,
     /// The views it picks by a root constant (`root_indexed_views`).
     pub(crate) indexed: Vec<larp_shader::resource::RootIndexedView>,
     /// The entries the shader moves halves through (`half_views`), in order,
@@ -624,6 +626,39 @@ pub(crate) struct TablePlan {
     /// computed ones. Diagnostics builds.
     #[cfg(feature = "diagnostics")]
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
+}
+
+
+/// The entries in one root table that can be written. None preserves the
+/// broad fallback for this table when analysis is incomplete or dynamic.
+fn table_uav_write_bits(
+    slot: u8,
+    used: &[larp_shader::UsedResource],
+    writes: &[larp_shader::resource::TableUavWrite],
+    complete: bool,
+    entries: usize,
+) -> Option<Vec<u64>> {
+    if !complete {
+        return None;
+    }
+    let mut bits = vec![0u64; entries.div_ceil(64)];
+    for write in writes.iter().filter(|write| write.slot == slot) {
+        if write.entry == larp_shader::resource::ALL_TABLE_UAV_ENTRIES {
+            return None;
+        }
+        let index = write.entry as usize;
+        if index >= entries
+            || !used.iter().any(|u| {
+                u.kind == larp_shader::ResourceType::Uav
+                    && u.slot == slot
+                    && u.table_offset_dwords / 8 == write.entry
+            })
+        {
+            return None;
+        }
+        bits[index / 64] |= 1 << (index % 64);
+    }
+    Some(bits)
 }
 
 impl Plan {
@@ -673,11 +708,19 @@ impl Plan {
                 let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
                 halves.sort_unstable();
                 halves.dedup();
+                let write_bits = table_uav_write_bits(
+                    slot,
+                    &used,
+                    &host.table_uav_writes,
+                    host.table_uav_writes_complete && !t.replaced,
+                    named.len(),
+                );
                 TablePlan {
                     slot,
                     used,
                     named,
                     named_bits,
+                    write_bits,
                     indexed: host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect(),
                     halves,
                     half_dwords,
@@ -1946,6 +1989,94 @@ fn root_signature(
     let mut cache = ROOT_CACHE.write().unwrap_or_else(|e| e.into_inner());
     let entry = cache.get_or_insert_with(HashMap::new).entry(key).or_insert_with(|| CachedRoot(root, bytes));
     Ok((entry.0.clone(), entry.1.clone()))
+}
+
+#[cfg(test)]
+mod table_write_footprint_tests {
+    use super::*;
+
+    fn used(slot: u8, entry: u32) -> larp_shader::UsedResource {
+        larp_shader::UsedResource {
+            kind: larp_shader::ResourceType::Uav,
+            root: larp_shader::RootType::Table,
+            table_offset_dwords: entry * 8,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot,
+        }
+    }
+
+    fn write(slot: u8, entry: u32) -> larp_shader::resource::TableUavWrite {
+        larp_shader::resource::TableUavWrite { slot, entry }
+    }
+
+    #[test]
+    fn marks_only_exact_table_uav_entries() {
+        let used = [used(4, 2), used(4, 7)];
+        let writes = [write(4, 7)];
+        let bits = table_uav_write_bits(4, &used, &writes, true, 8).unwrap();
+        assert_eq!(bits, [1u64 << 7]);
+    }
+
+    #[test]
+    fn tracks_entries_across_bitset_word_boundaries() {
+        let used = [used(4, 63), used(4, 64), used(4, 127)];
+        let writes = [write(4, 64), write(4, 127)];
+        let bits = table_uav_write_bits(4, &used, &writes, true, 128).unwrap();
+        assert_eq!(bits.len(), 2);
+        assert_eq!(bits[0], 0);
+        assert_eq!(bits[1], (1u64 << 0) | (1u64 << 63));
+    }
+
+    #[test]
+    fn table_without_stores_has_an_empty_write_set() {
+        let used = [used(4, 2), used(4, 7)];
+        let bits = table_uav_write_bits(4, &used, &[], true, 8).unwrap();
+        assert_eq!(bits, [0]);
+    }
+
+    #[test]
+    fn dynamic_table_indices_keep_broad_fallback() {
+        let used = [used(4, 2), used(4, 7)];
+        let writes = [write(
+            4,
+            larp_shader::resource::ALL_TABLE_UAV_ENTRIES,
+        )];
+        assert!(table_uav_write_bits(4, &used, &writes, true, 8).is_none());
+    }
+
+    #[test]
+    fn incomplete_analysis_keeps_broad_fallback() {
+        let used = [used(4, 2)];
+        let writes = [write(4, 2)];
+        assert!(table_uav_write_bits(4, &used, &writes, false, 8).is_none());
+    }
+
+    #[test]
+    fn an_unmapped_or_non_uav_entry_keeps_broad_fallback() {
+        let used = [used(4, 2)];
+        assert!(table_uav_write_bits(4, &used, &[write(4, 3)], true, 8).is_none());
+        assert!(table_uav_write_bits(4, &used, &[write(4, 8)], true, 8).is_none());
+    }
+
+    #[test]
+    fn writes_for_other_root_tables_do_not_affect_this_table() {
+        let used = [used(4, 2)];
+        let writes = [write(9, 6)];
+        let bits = table_uav_write_bits(4, &used, &writes, true, 8).unwrap();
+        assert_eq!(bits, [0]);
+    }
+
+    #[test]
+    fn same_entry_in_another_table_does_not_validate_this_tables_write() {
+        // Entry offsets are relative to each root table and can coincide.
+        // A match from another slot must not authorize narrowing this table.
+        let used = [used(9, 2)];
+        let writes = [write(4, 2)];
+        assert!(table_uav_write_bits(4, &used, &writes, true, 8).is_none());
+    }
 }
 
 #[cfg(test)]

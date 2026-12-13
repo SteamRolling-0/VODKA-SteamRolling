@@ -366,6 +366,21 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 
 /// The exact raw-address write path is opt-in until its workload behaviour
 /// has been validated in-game. Unset keeps the established conservative path.
+/// Per-entry table UAV write tracking stays opt-in until workload
+/// validation. Any incomplete or dynamic table analysis keeps broad fallback.
+fn precise_table_uav_writes_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let value = std::env::var("LARP_PRECISE_TABLE_UAV_WRITES").ok();
+        let enabled = parse_precise_memory_writes(value.as_deref());
+        tracing::info!(
+            enabled,
+            "perf: precise table UAV write entries (LARP_PRECISE_TABLE_UAV_WRITES, default off)"
+        );
+        enabled
+    })
+}
+
 fn precise_root_uav_writes_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -1369,6 +1384,8 @@ struct Reads<'a> {
     picks: &'a [u32],
     /// Slots that need a view instead of a byte address. None means every slot.
     slot_bits: Option<&'a [u64]>,
+    /// Exact UAV entries the shader may write; None retains broad fallback.
+    write_bits: Option<&'a [u64]>,
 }
 
 impl Reads<'_> {
@@ -1378,6 +1395,13 @@ impl Reads<'_> {
 
     fn has(&self, k: u32) -> bool {
         self.names(k) || self.picks.binary_search(&k).is_ok()
+    }
+
+    #[inline]
+    fn writes(&self, k: u32) -> Option<bool> {
+        let bits = self.write_bits?;
+        let index = k as usize / 64;
+        Some(bits.get(index).is_some_and(|word| word & (1 << (k % 64)) != 0))
     }
 
     #[inline(always)]
@@ -6264,7 +6288,7 @@ impl State {
                 let why = if now != 0 { now } else { host.null_why(index) };
                 crate::nullviews::note(why, u.slot, u.table_offset_dwords, &view);
             }
-            readable(list, u.kind, &view, None);
+            readable(list, u.kind, &view, None, None);
             #[cfg(feature = "diagnostics")]
             if crate::descriptor::host::is_texture_view(&view) {
                 crate::texlevels::bind(std::ptr::from_ref(list) as usize, handle);
@@ -6536,11 +6560,35 @@ impl State {
                 }
                 &selected[..]
             };
+            let write_bits = if precise_table_uav_writes_enabled() {
+                table_plan.write_bits.as_deref()
+            } else {
+                None
+            };
+            if write_bits.is_some()
+                && table_plan.used.iter().any(|u| u.kind == ResourceType::Uav)
+            {
+                static REPORTED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !REPORTED.swap(true, Ordering::Relaxed) {
+                    let written_entries = write_bits
+                        .into_iter()
+                        .flatten()
+                        .map(|word| word.count_ones() as u64)
+                        .sum::<u64>();
+                    tracing::info!(
+                        slot,
+                        written_entries,
+                        "perf: precise table UAV write entries active"
+                    );
+                }
+            }
             let reads = Reads {
                 named: &table_plan.named,
                 bits: &table_plan.named_bits,
                 picks,
                 slot_bits: (!table_plan.every_slot).then_some(table_plan.slot_bits.as_slice()),
+                write_bits,
             };
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // Expanded zero-copy standing-table fast path: ~95%+ of binds reuse a
@@ -7035,7 +7083,7 @@ impl State {
                         built.bytes.push(k);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
-                    None => self.list_entry(list, title, host, heap_key, staged_here, entry_kind(e), reads.has(k), kept, decoded)?,
+                    None => self.list_entry(list, title, host, heap_key, staged_here, entry_kind(e), reads.has(k), reads.writes(k), kept, decoded)?,
                 };
                 changed |= built.write_entry(i, layout, record, &entry);
             }
@@ -7077,7 +7125,7 @@ impl State {
                     own => Some((own, *word)),
                 };
                 let decoded = crate::descriptor::record_from_words(bind_record(captured, table, in_heap, i, k));
-                let entry = self.list_entry(list, title(k), host, heap_key, staged_here, entry_kind(*e), reads.has(k), kept, decoded);
+                let entry = self.list_entry(list, title(k), host, heap_key, staged_here, entry_kind(*e), reads.has(k), reads.writes(k), kept, decoded);
                 let Some(entry) = entry else {
                     built.made = false;
                     return None;
@@ -7140,7 +7188,7 @@ impl State {
             let e = built.entries[i];
             worked += 1;
             let decoded = crate::descriptor::record_from_words(bind_record(captured, table, in_heap, i, k));
-            if let Some(lasts) = state.read_entry(list, built.words[k as usize], decoded, entry_kind(e)) {
+            if let Some(lasts) = state.read_entry(list, built.words[k as usize], decoded, entry_kind(e), reads.writes(k)) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.lasts_mask |= 1u8 << (lasts as u8);
                 built.owed -= 1;
@@ -7211,7 +7259,7 @@ impl State {
             bytes_word(list, host, handle)
         } else {
             let decoded = title.and_then(|_| crate::descriptor::record_from_words(crate::descriptor::record_words(handle)));
-            self.list_entry(list, title, host, heap_key, staged_here, entry_kind(old), false, None, decoded)
+            self.list_entry(list, title, host, heap_key, staged_here, entry_kind(old), false, None, None, decoded)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -7259,6 +7307,7 @@ impl State {
         word: u32,
         record: Option<DecodedRecord>,
         kind: ResourceType,
+        writes: Option<bool>,
     ) -> Option<Lasts> {
         use crate::descriptor::stage;
         if let Some(DecodedRecord::Staged(r)) = record
@@ -7277,7 +7326,7 @@ impl State {
             if let Some(taken) = stage::find(&r, &self.live)
                 && taken.index() == word
             {
-                return match readable(list, kind, taken.view(), Some(&taken)) {
+                return match readable(list, kind, taken.view(), Some(&taken), writes) {
                     Some(steady) if self.seen.named.test(n) => {
                         self.seen.made_ready(list, n, steady);
                         Some(steady.lasts())
@@ -7288,7 +7337,7 @@ impl State {
         }
         match decoded_view(record) {
             Some(View::Constant(..)) | None => Some(Lasts::List),
-            Some(view) => readable(list, kind, &view, None).map(Steady::lasts),
+            Some(view) => readable(list, kind, &view, None, writes).map(Steady::lasts),
         }
     }
 
@@ -7437,6 +7486,7 @@ impl State {
         staged_here: bool,
         kind: ResourceType,
         read: bool,
+        writes: Option<bool>,
         kept: Option<(Own, u32)>,
         decoded: Option<DecodedRecord>,
     ) -> Option<Entry> {
@@ -7494,7 +7544,7 @@ impl State {
         // What follows a view's slot: its memory made readable if the stage
         // reads the entry.
         let after = |view: &View, staged: Option<&stage::Taken>| {
-            if read { readable(list, kind, view, staged) } else { None }
+            if read { readable(list, kind, view, staged, writes) } else { None }
         };
         // A buffer view the stage reads left null: counted by why for the
         // stage's program (`crate::nullviews`).
@@ -7687,7 +7737,7 @@ impl State {
         if let Some(resource) = host.make_held(index, &view) {
             self.held.push(HeldResource(resource));
         }
-        readable(list, kind, &view, None);
+        readable(list, kind, &view, None, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
         self.byte_views.insert(key, index);
         Some(index)
@@ -7711,7 +7761,7 @@ impl State {
         if let Some(resource) = host.make_held(index, twin) {
             self.held.push(HeldResource(resource));
         }
-        readable(list, kind, view, None);
+        readable(list, kind, view, None, None);
         crate::halves::add(crate::halves::N::Twins, 1);
         Some(index)
     }
@@ -8748,6 +8798,7 @@ fn readable(
     kind: ResourceType,
     view: &View,
     staged: Option<&crate::descriptor::stage::Taken>,
+    writes: Option<bool>,
 ) -> Option<Steady> {
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
@@ -8834,7 +8885,8 @@ fn readable(
         // Shaders' writes through it stay in the buffer, with nothing to
         // declare: the fed heap. Through any other copy they are declared at
         // every use.
-        let declared = kind == ResourceType::Uav && !shadow.writes_stay();
+        let gpu_writes = writes.unwrap_or_else(|| STORES.get());
+        let declared = kind == ResourceType::Uav && gpu_writes && !shadow.writes_stay();
         if shadow.only_held() {
             let _first = shadow.owned_use(list, address, len, Ask::sized(who, len));
             steady = match (shadow.uploaded(), declared) {
@@ -8862,11 +8914,11 @@ fn readable(
         #[cfg(feature = "diagnostics")]
         drawstat::add(drawstat::UNORDERED_DECLARED, u64::from(declared));
         if kind == ResourceType::Uav {
-            // A shader that cannot store to buffers leaves the range as
+            // A shader that cannot store to this view leaves its range as
             // the title has it: nothing to find afterwards.
-            if STORES.get() {
+            if gpu_writes {
                 shadow.gpu_writes(list, address, len);
-            } else {
+            } else if writes.is_none() {
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
@@ -9171,7 +9223,7 @@ mod tests {
             entries: vec![2 | (crate::tablefill::UAV << crate::tablefill::CLASS_SHIFT), 0, 3],
             ..Default::default()
         };
-        let reads = Reads { named: &[], bits: &[], picks: &[], slot_bits: None };
+        let reads = Reads { named: &[], bits: &[], picks: &[], slot_bits: None, write_bits: None };
         let mut snapshot = TableSnapshot::default();
         let capture = |snapshot: &mut TableSnapshot, table: &[[u64; 4]]| {
             snapshot.capture(&built, true, 0, reads, &[8, 24], |k| {
@@ -9206,7 +9258,7 @@ mod tests {
         built.owe();
         let mut named = vec![None; 66];
         named[65] = Some(ResourceType::Srv);
-        let reads = Reads { named: &named, bits: &[0, 2], picks: &[1, 3, 7, 65, 100], slot_bits: None };
+        let reads = Reads { named: &named, bits: &[0, 2], picks: &[1, 3, 7, 65, 100], slot_bits: None, write_bits: None };
         let mut snapshot = TableSnapshot::default();
         snapshot.capture(&built, true, 0, reads, &[8], |_| [42; 4]);
         let mut visited = Vec::new();
@@ -9245,7 +9297,7 @@ mod tests {
         for k in [1, 2, 3] {
             named[k] = Some(ResourceType::Srv);
         }
-        let reads = Reads { named: &named, bits: &[0b1110], picks: &[2, 64, 65, 66], slot_bits: Some(&[4, 2]) };
+        let reads = Reads { named: &named, bits: &[0b1110], picks: &[2, 64, 65, 66], slot_bits: Some(&[4, 2]), write_bits: None };
         let mut snapshot = TableSnapshot::default();
         let mut visit = |reads, dirty| {
             let mut visited = Vec::new();
@@ -9373,7 +9425,7 @@ mod tests {
     fn standing_byte_views_respect_slot_and_read_masks() {
         let mut named = [None; 64];
         named[63] = Some(ResourceType::Srv);
-        let reads = Reads { named: &named, bits: &[1 << 63], picks: &[64], slot_bits: None };
+        let reads = Reads { named: &named, bits: &[1 << 63], picks: &[64], slot_bits: None, write_bits: None };
         assert!(!reads.needs_byte_views(&[]));
         assert!(reads.needs_byte_views(&[127]));
         assert!(!Reads { slot_bits: Some(&[]), ..reads }.needs_byte_views(&[63, 64]));
@@ -9383,6 +9435,27 @@ mod tests {
         assert!(slots.needs_byte_views(&[64]));
         assert!(!Reads { slot_bits: Some(&[1, 2]), ..reads }.needs_byte_views(&[63, 64]));
         assert!(!slots.needs_byte_views(&[65, 128]));
+    }
+
+    #[test]
+    fn precise_table_write_bits_distinguish_written_and_read_only_entries() {
+        let named = [Some(ResourceType::Uav); 128];
+        let bits = [u64::MAX; 2];
+        let picks = [];
+        let slot_bits = None;
+        let write_bits = [1 << 2, 1 << 6];
+        let reads = Reads {
+            named: &named,
+            bits: &bits,
+            picks: &picks,
+            slot_bits,
+            write_bits: Some(&write_bits),
+        };
+        assert_eq!(reads.writes(2), Some(true));
+        assert_eq!(reads.writes(3), Some(false));
+        assert_eq!(reads.writes(70), Some(true));
+        assert_eq!(reads.writes(130), Some(false));
+        assert_eq!(Reads { write_bits: None, ..reads }.writes(2), None);
     }
 
     #[test]
