@@ -366,6 +366,21 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 
 /// The exact raw-address write path is opt-in until its workload behaviour
 /// has been validated in-game. Unset keeps the established conservative path.
+/// Per-entry table UAV write tracking stays opt-in until workload
+/// validation. Any incomplete or dynamic table analysis keeps broad fallback.
+fn precise_table_uav_writes_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let value = std::env::var("LARP_PRECISE_TABLE_UAV_WRITES").ok();
+        let enabled = parse_precise_memory_writes(value.as_deref());
+        tracing::info!(
+            enabled,
+            "perf: precise table UAV write entries (LARP_PRECISE_TABLE_UAV_WRITES, default off)"
+        );
+        enabled
+    })
+}
+
 fn precise_root_uav_writes_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
