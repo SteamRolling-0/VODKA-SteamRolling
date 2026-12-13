@@ -603,6 +603,26 @@ pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     }
     out
 }
+/// Sorts and coalesces ranges in place, retaining the caller's allocation.
+fn join_in_place(ranges: &mut Vec<(usize, usize)>) {
+    ranges.sort_unstable();
+    let mut written = 0;
+    for read in 0..ranges.len() {
+        let (from, to) = ranges[read];
+        if from >= to {
+            continue;
+        }
+        if written > 0 && from <= ranges[written - 1].1 {
+            ranges[written - 1].1 = ranges[written - 1].1.max(to);
+        } else {
+            ranges[written] = (from, to);
+            written += 1;
+        }
+    }
+    ranges.truncate(written);
+}
+
+
 
 /// A declared range of a copy in the card's memory, as the compare on the
 /// card takes it: its offsets in the copy, its first 64 KiB piece (pieces
@@ -966,6 +986,20 @@ thread_local! {
     static UPDATE_GROUP_SCRATCH: std::cell::RefCell<Vec<(usize, usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
+
+#[derive(Default)]
+struct TakeExactScratch {
+    ranges: Vec<(usize, usize)>,
+    busy: Vec<(usize, usize)>,
+    free: Vec<(usize, usize)>,
+}
+
+thread_local! {
+    /// Exact-sized view refreshes reuse their clipped, busy, and free spans.
+    static TAKE_EXACT_SCRATCH: std::cell::RefCell<TakeExactScratch> =
+        std::cell::RefCell::new(TakeExactScratch::default());
+}
+
 
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
@@ -3935,56 +3969,64 @@ impl Shadow {
         if self.owned {
             return (0, 0, 0);
         }
-        let ranges = self.cut(ranges);
-        let (Some(&(from, _)), Some(&(_, to))) = (ranges.first(), ranges.last()) else {
-            return (0, 0, 0);
-        };
-        let count = ranges.len();
-        let asked: usize = ranges.iter().map(|r| r.1 - r.0).sum();
-        let busy = self.busy(from, to);
-        let free = if busy.is_empty() { ranges } else { outside_ranges(&ranges, busy) };
-        let mut copied = 0;
-        for &(lo, hi) in &free {
-            // Final ranges there (`crate::finals`): taken once per
-            // generation, then left alone.
-            let once = |a: usize, b: usize| {
-                crate::regions::why(a, b, crate::regions::Why::Final);
-                self.copy(a, b)
+        TAKE_EXACT_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let TakeExactScratch { ranges: clipped, busy, free } = &mut *scratch;
+            clipped.clear();
+            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            clipped.extend(
+                ranges
+                    .iter()
+                    .map(|&(a, b)| (a.max(start), b.min(end)))
+                    .filter(|r| r.0 < r.1),
+            );
+            join_in_place(clipped);
+            let (Some(&(from, _)), Some(&(_, to))) = (clipped.first(), clipped.last()) else {
+                return (0, 0, 0);
             };
-            let plain = match crate::finals::refresh(&self.held, lo, hi, crate::finals::Path::BySize, once) {
-                Some((plain, bytes)) => {
-                    copied += bytes;
-                    plain
-                }
-                None => vec![(lo, hi)],
-            };
-            for (a, b) in plain {
-                crate::regions::why(a, b, crate::regions::Why::BySize);
-                copied += self.copy(a, b);
+            let count = clipped.len();
+            let asked: usize = clipped.iter().map(|r| r.1 - r.0).sum();
+            busy.clear();
+            busy.extend(
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .filter(|&&(a, e)| a < to && e > from)
+                    .map(|&(a, e)| (a.max(from), e.min(to))),
+            );
+            free.clear();
+            if busy.is_empty() {
+                free.extend(clipped.iter().copied());
+            } else {
+                busy.sort_unstable();
+                outside_sorted_into(clipped, busy, free);
             }
-        }
-        let free_bytes: usize = free.iter().map(|r| r.1 - r.0).sum();
-        (count, copied, asked - free_bytes)
-    }
-
-    /// `ranges` of title memory cut to the buffer, in order, those that
-    /// overlap or touch as one.
-    fn cut(&self, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
-        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        joined(ranges.iter().map(|&(a, b)| (a.max(start), b.min(end))).filter(|r| r.0 < r.1).collect())
-    }
-
-    /// The ranges shaders of a submission not yet copied back may be
-    /// writing, cut to title memory `[from, to)`: what a refresh leaves
-    /// alone, as [`Shadow::update`] does.
-    fn busy(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|&&(a, e)| a < to && e > from)
-            .map(|&(a, e)| (a.max(from), e.min(to)))
-            .collect()
+            let mut copied = 0;
+            for &(lo, hi) in free.iter() {
+                let once = |a: usize, b: usize| {
+                    crate::regions::why(a, b, crate::regions::Why::Final);
+                    self.copy(a, b)
+                };
+                let plain = match crate::finals::refresh(&self.held, lo, hi, crate::finals::Path::BySize, once) {
+                    Some((plain, bytes)) => {
+                        copied += bytes;
+                        plain
+                    }
+                    None => vec![(lo, hi)],
+                };
+                for (a, b) in plain {
+                    crate::regions::why(a, b, crate::regions::Why::BySize);
+                    copied += self.copy(a, b);
+                }
+            }
+            let free_bytes: usize = free.iter().map(|r| r.1 - r.0).sum();
+            let result = (count, copied, asked - free_bytes);
+            if clipped.capacity() > 8192 { *clipped = Vec::new(); }
+            if busy.capacity() > 8192 { *busy = Vec::new(); }
+            if free.capacity() > 8192 { *free = Vec::new(); }
+            result
+        })
     }
 
     /// Whether shaders read and write this copy in the card's own memory
@@ -7212,5 +7254,42 @@ mod merge_under_writes_scratch_tests {
         changed_runs_into(&now, &now, &mut runs);
         assert!(runs.is_empty());
         assert!(runs.capacity() >= capacity);
+    }
+}
+
+#[cfg(test)]
+mod take_exact_scratch_tests {
+    use super::join_in_place;
+
+    #[test]
+    fn join_in_place_matches_sorted_union_and_reuses_capacity() {
+        let mut ranges = vec![(20, 24), (2, 5), (4, 8), (12, 14), (8, 10), (30, 30), (0, 2)];
+        let capacity = ranges.capacity();
+        join_in_place(&mut ranges);
+        assert_eq!(ranges, vec![(0, 10), (12, 14), (20, 24)]);
+        assert!(ranges.capacity() >= capacity);
+
+        ranges.clear();
+        join_in_place(&mut ranges);
+        assert!(ranges.is_empty());
+    }
+
+
+    #[test]
+    fn join_in_place_matches_reference_for_small_unsorted_interval_sets() {
+        use super::joined;
+        let intervals: Vec<_> = (0..=4)
+            .flat_map(|a| (0..=4).map(move |b| (a, b)))
+            .collect();
+        for &a in &intervals {
+            for &b in &intervals {
+                for &c in &intervals {
+                    let mut input = vec![a, b, c];
+                    let expected = joined(input.iter().copied().filter(|r| r.0 < r.1).collect());
+                    join_in_place(&mut input);
+                    assert_eq!(input, expected, "input intervals: {a:?}, {b:?}, {c:?}");
+                }
+            }
+        }
     }
 }
