@@ -2808,6 +2808,60 @@ static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU3
 static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether D3D12 reported native 16-bit shader arithmetic support.
+static HOST_NATIVE_FP16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the selected D3D12 device supports native 16-bit shader arithmetic.
+pub fn set_host_native_fp16(supported: bool) {
+    HOST_NATIVE_FP16.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Force native half lowering in emitter tests, without depending on the test host GPU.
+    pub(super) static TEST_NATIVE_FP16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn native_fp16_requested(value: Option<&str>, nvidia: bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        Some(_) => false,
+        None => nvidia,
+    }
+}
+
+/// Native half arithmetic is enabled only when the selected device reports
+/// D3D12_OPTIONS4 support. NVIDIA is the default vendor until Wave64 parity is
+/// verified; other capable adapters may opt in explicitly with LARP_FP16_FULL=1.
+pub fn native_fp16_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_NATIVE_FP16.get() {
+        return enabled;
+    }
+    static REQUESTED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let requested = *REQUESTED.get_or_init(|| {
+        std::env::var("LARP_FP16_FULL")
+            .ok()
+            .map(|value| native_fp16_requested(Some(&value), false))
+    });
+    HOST_NATIVE_FP16.load(std::sync::atomic::Ordering::Relaxed)
+        && requested.unwrap_or_else(host_nvidia)
+}
+
+#[cfg(test)]
+#[test]
+fn native_fp16_switch_defaults_to_nvidia_and_honours_overrides() {
+    assert!(native_fp16_requested(None, true));
+    assert!(!native_fp16_requested(None, false));
+    for value in ["1", "on", "true", "yes"] {
+        assert!(native_fp16_requested(Some(value), false), "{value}");
+    }
+    for value in ["0", "off", "false", "no", "unexpected"] {
+        assert!(!native_fp16_requested(Some(value), true), "{value}");
+    }
+}
+
 /// Tells the translator whether the host GPU is AMD's (`VendorId == 0x1002`):
 /// the AMD-only forms below are on then. From larpcity/larp's AMD builds.
 pub fn set_host_amd(on: bool) {
@@ -5841,6 +5895,27 @@ impl<'a> Lower<'a> {
     fn f16_narrow(&mut self, f: V, kind: &str, exact: bool) -> V {
         let rtz = self.mode16 == Some(3);
         self.f16_bits(f, rtz, kind, exact)
+    }
+
+    /// Emit one native DXIL half operation from the console's low 16-bit values.
+    /// Callers must already have checked the device capability, rounding mode and modifiers.
+    fn native_half_bin(&mut self, op: &str, a: V, b: V) -> V {
+        let c = self.cur;
+        let i16 = self.s.m.int(16);
+        let half = self.s.half();
+        let [a, b] = [a, b].map(|bits| {
+            let bits = self.s.m.cast(c, Cast::Trunc, bits, i16);
+            self.s.m.cast(c, Cast::Bitcast, bits, half)
+        });
+        let result = match op {
+            "add_f16" => self.s.m.bin(c, Bin::Add, a, b),
+            "sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
+            "subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
+            "mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
+            _ => unreachable!("a native half binary operation"),
+        };
+        let bits = self.s.m.cast(c, Cast::Bitcast, result, i16);
+        self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32)
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even.
@@ -12609,6 +12684,20 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
+        // Keep f32 arithmetic and its two-rounding behaviour for fused operations,
+        // modifiers, and non-nearest modes. Only simple, unmodified binary ops are native.
+        if native_fp16_enabled()
+            && self.mode16 == Some(0)
+            && v.omod == 0
+            && !v.clamp
+            && v.abs == 0
+            && v.neg == 0
+            && matches!(name, "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16")
+        {
+            let (a, b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+            let result = self.native_half_bin(&name[2..], a, b);
+            return self.write_half(inst, result, guard);
+        }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
@@ -12901,12 +12990,18 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let f32t = self.s.t.f32;
+        let native = native_fp16_enabled()
+            && self.mode16 == Some(0)
+            && !v.clamp
+            && v.neg == 0
+            && v.neg_hi == 0
+            && matches!(op, "add_f16" | "mul_f16");
         let mut halves = Vec::new();
         for high in [false, true] {
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;
-                if float {
+                if float && !native {
                     let mut f = self
                         .s
                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
@@ -12920,7 +13015,9 @@ impl<'a> Lower<'a> {
                     xs.push(h);
                 }
             }
-            let r = if float {
+            let r = if native {
+                self.native_half_bin(op, xs[0], xs[1])
+            } else if float {
                 let mut f = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
