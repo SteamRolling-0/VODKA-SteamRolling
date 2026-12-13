@@ -3679,9 +3679,9 @@ impl Shadow {
                         add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
                     }
                     if marks.capacity() > 65536 {
-                            *marks = Vec::new();
-                        }
-                        return Some(copied);
+                        *marks = Vec::new();
+                    }
+                    return Some(copied);
                 }
                 self.watched.store(NOT_WATCHED, Ordering::Relaxed);
                 marks.clear();
