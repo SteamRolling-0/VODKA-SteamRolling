@@ -690,6 +690,9 @@ struct Pending {
     list: Vec<(usize, usize)>,
     set: std::collections::HashSet<(usize, usize)>,
     closed: std::collections::HashSet<(usize, usize)>,
+    /// Disjoint union of ranges with snapshots, keyed by absolute title address.
+    /// This avoids scanning every pending declaration for each overlapping write.
+    covered: std::collections::BTreeMap<usize, usize>,
     /// Reused by overlapping shader-write declarations; these are scratch,
     /// not part of the ranges visible through Pending's slice interface.
     parts: Vec<(usize, usize)>,
@@ -707,22 +710,77 @@ impl Pending {
         }
     }
 
+    /// Adds a snapshotted range to the disjoint union, merging overlaps and
+    /// adjacent intervals so overlap queries visit only relevant coverage.
+    fn cover(&mut self, range: (usize, usize)) {
+        insert_covered(&mut self.covered, range);
+    }
+
+    /// Rebuilds the coverage index after declarations are released. Closed
+    /// ranges have no snapshot and therefore must not cover any bytes.
+    fn rebuild_covered(&mut self) {
+        self.covered.clear();
+        for &(from, to) in &self.list {
+            if !self.closed.contains(&(from, to)) {
+                insert_covered(&mut self.covered, (from, to));
+            }
+        }
+    }
+
     fn retain(&mut self, mut keep: impl FnMut(&(usize, usize)) -> bool) {
+        let mut removed = false;
         let (set, closed) = (&mut self.set, &mut self.closed);
         self.list.retain(|r| {
             let kept = keep(r);
             if !kept {
+                removed = true;
                 set.remove(r);
                 closed.remove(r);
             }
             kept
         });
+        if removed {
+            self.rebuild_covered();
+        }
     }
 
     /// Whether `range` is declared only as closed ([`Shadow::closing`]).
     fn closed(&self, range: &(usize, usize)) -> bool {
         !self.closed.is_empty() && self.closed.contains(range)
     }
+}
+
+/// Inserts an interval into a map representing a disjoint, coalesced union.
+fn insert_covered(covered: &mut std::collections::BTreeMap<usize, usize>, range: (usize, usize)) {
+    let (mut from, mut to) = range;
+    if from >= to {
+        return;
+    }
+
+    if let Some((&start, &end)) = covered.range(..=from).next_back() {
+        // Most repeated views are wholly inside an already snapshotted span.
+        // Keep that hot case allocation-free.
+        if end >= to {
+            return;
+        }
+        if end >= from {
+            from = start;
+            to = to.max(end);
+            covered.remove(&start);
+        }
+    }
+
+    loop {
+        let next = covered.range(from..).next().map(|(&start, &end)| (start, end));
+        let Some((start, end)) = next else { break };
+        if start > to {
+            break;
+        }
+        to = to.max(end);
+        covered.remove(&start);
+    }
+
+    covered.insert(from, to);
 }
 
 impl std::ops::Deref for Pending {
@@ -2971,26 +3029,22 @@ impl Shadow {
         // been refreshed since, and keeps the bytes taken then).
         let first = self.inside(address, len);
         // A title can declare thousands of overlapping views per frame.
-        // Keep the two interval-work vectors with this copy instead of
-        // allocating fresh empty vectors for every declaration.
+        // Keep the interval-work vectors with this copy and query only the
+        // coalesced snapshot coverage that can intersect this declaration.
         let mut parts = std::mem::take(&mut pending.parts);
         let mut spare = std::mem::take(&mut pending.spare);
+        parts.clear();
+        spare.clear();
         let mut split = false;
-        for &(a, e) in pending.iter() {
-            // (Most declared ranges lie elsewhere in the copy. A closed
-            // range has no bytes in the snapshot.)
-            if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
-                continue;
+        let mut subtract = |a: usize, e: usize| {
+            if e <= address || a >= address + len {
+                return;
             }
             let (a, e) = self.inside(a, e - a);
             if !split {
                 parts.push(first);
                 split = true;
             }
-            // Overlapping declarations can split the snapshot into several
-            // pieces. Reuse the previous pass's vector instead of allocating
-            // a new rest buffer for every overlap (dispatches often declare
-            // the same large heap through many overlapping views).
             spare.clear();
             for &(from, to) in &parts {
                 if e <= from || a >= to {
@@ -3005,8 +3059,29 @@ impl Shadow {
                 }
             }
             std::mem::swap(&mut parts, &mut spare);
+        };
+        // The predecessor may begin before this range and still overlap it.
+        if let Some((&a, &e)) = pending.covered.range(..=address).next_back()
+            && e > address
+        {
+            subtract(a, e);
         }
+        // All later intervals are disjoint and sorted; stop at the first
+        // one beginning beyond the declaration.
+        for (&a, &e) in pending.covered.range((
+            std::ops::Bound::Excluded(address),
+            std::ops::Bound::Unbounded,
+        )) {
+            if a >= address + len {
+                break;
+            }
+            subtract(a, e);
+        }
+        drop(subtract);
         pending.push(range);
+        if first.0 < first.1 {
+            pending.cover((self.start as usize + first.0, self.start as usize + first.1));
+        }
         let taken: usize = if split {
             parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum()
         } else {
@@ -7316,6 +7391,50 @@ mod flight_release_scratch_tests {
         flights.declare((0x4000, 0x4100), 7);
         flights.done_into(&[(0x4000, 0x4100)], &mut free);
         assert_eq!(free, vec![(0x4000, 0x4100)]);
+    }
+}
+
+#[cfg(test)]
+mod pending_coverage_tests {
+    use super::{Pending, insert_covered};
+
+    #[test]
+    fn coverage_coalesces_overlapping_and_adjacent_ranges() {
+        let mut covered = std::collections::BTreeMap::new();
+        for range in [(100, 200), (300, 400), (150, 350), (400, 450), (10, 20)] {
+            insert_covered(&mut covered, range);
+        }
+        assert_eq!(
+            covered.iter().map(|(&a, &b)| (a, b)).collect::<Vec<_>>(),
+            vec![(10, 20), (100, 450)]
+        );
+        // A contained view must not split or replace the existing coverage.
+        insert_covered(&mut covered, (200, 250));
+        assert_eq!(
+            covered.into_iter().collect::<Vec<_>>(),
+            vec![(10, 20), (100, 450)]
+        );
+    }
+
+    #[test]
+    fn rebuild_excludes_closed_ranges_and_tracks_releases() {
+        let mut pending = Pending::default();
+        let a = (100, 200);
+        let b = (150, 250);
+        let c = (300, 400);
+        pending.push(a);
+        pending.cover(a);
+        pending.push(b);
+        pending.cover(b);
+        pending.push(c);
+        pending.closed.insert(c);
+
+        pending.rebuild_covered();
+        assert_eq!(pending.covered.iter().map(|(&a, &b)| (a, b)).collect::<Vec<_>>(), vec![(100, 250)]);
+
+        pending.retain(|range| *range != a);
+        assert_eq!(pending.covered.iter().map(|(&a, &b)| (a, b)).collect::<Vec<_>>(), vec![(150, 250)]);
+        assert!(pending.closed.contains(&c));
     }
 }
 
