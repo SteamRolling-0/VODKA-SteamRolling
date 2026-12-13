@@ -605,16 +605,31 @@ pub(crate) fn ready(
     // Exact stores can point outside the root view's first 4 MiB window.
     // Map them before refreshing: existing numbered pages must retain the
     // same read-before-write freshness guarantees as the conservative path.
+    // If any exact page cannot be represented (non-title memory, directory
+    // limit, or no copy number), fall back to the established broad path.
+    let mut precise_mapped = true;
     if let Some(ranges) = precise_writes {
-        for &(start, end) in ranges {
+        'ranges: for &(start, end) in ranges {
             let mut at = start;
             while at < end {
-                let _ = m.map(at);
-                let page_end = (at / PAGE + 1) * PAGE;
+                let page = at / PAGE;
+                if page >= u64::from(MEMORY_PAGES) - 1 || m.map(at).is_err() {
+                    precise_mapped = false;
+                    break 'ranges;
+                }
+                let Some(page_end) = page.checked_add(1).and_then(|p| p.checked_mul(PAGE)) else {
+                    precise_mapped = false;
+                    break 'ranges;
+                };
+                if page_end <= at {
+                    precise_mapped = false;
+                    break 'ranges;
+                }
                 at = end.min(page_end);
             }
         }
     }
+    let precise_writes = if precise_mapped { precise_writes } else { None };
     let heap_key = std::ptr::from_ref(heap) as usize;
     if !m.heaps.contains_key(&heap_key) {
         // Held for the heap's life: not given back with a list's slots.
