@@ -738,19 +738,28 @@ fn ask_run(pieces: &[(usize, usize)], covered: &mut Vec<(usize, usize)>) {
 
 /// Runs `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` for page range `[first, last)`
 /// while caller holds `lock_write_watch(first * PAGE, last * PAGE)`.
+thread_local! {
+    /// Reused output for the deduplicated pages returned by GetWriteWatch.
+    /// The caller consumes it before returning to this thread's event loop.
+    static WRITE_PAGES: std::cell::RefCell<Vec<(usize, u16)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn query_write_watch_locked(
     first: usize,
     last: usize,
     site: u8,
-) -> Option<Vec<(usize, u16)>> {
+    dedup: &mut Vec<(usize, u16)>,
+) -> Option<()> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    dedup.clear();
     if first >= last {
-        return Some(Vec::new());
+        return Some(());
     }
     let needed = (last - first) * (PAGE / KERNEL_PAGE);
     if needed == 0 {
-        return Some(Vec::new());
+        return Some(());
     }
     thread_local! {
         static FOUND: std::cell::RefCell<(Vec<usize>, u32)> =
@@ -758,8 +767,7 @@ fn query_write_watch_locked(
     }
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    let max_pages = last - first;
-    let (failed, pages) = FOUND.with(|cell| {
+    let failed = FOUND.with(|cell| {
         let (found, stale) = &mut *cell.borrow_mut();
         if found.len() < needed {
             found.resize(needed, 0);
@@ -787,10 +795,10 @@ fn query_write_watch_locked(
         let _ = site;
         if failed {
             trim_found(found, stale);
-            return (true, Vec::new());
+            return true;
         }
         let gran = granularity as usize;
-        let mut dedup: Vec<(usize, u16)> = Vec::with_capacity(count.min(max_pages));
+        dedup.reserve(count.saturating_sub(dedup.capacity()));
         for &at in &found[..count] {
             let page = at / PAGE;
             let bit = if gran >= PAGE {
@@ -804,7 +812,7 @@ fn query_write_watch_locked(
             }
         }
         trim_found(found, stale);
-        (false, dedup)
+        false
     });
     if failed {
         return None;
@@ -817,7 +825,7 @@ fn query_write_watch_locked(
         add(C::WatchUs, us);
         slow(us);
     }
-    Some(pages)
+    Some(())
 }
 
 /// Asks the kernel for the written pages of pages `[first, last)` and notes
@@ -826,13 +834,20 @@ fn query_write_watch_locked(
 fn ask_kernel(first: usize, last: usize) -> bool {
     let _zone = larp_tracy::zone!("write watch: GetWriteWatch over the asked run");
     let ww = lock_write_watch(first * PAGE, last * PAGE);
-    let Some(pages) = query_write_watch_locked(first, last, 0) else {
+    let queried = WRITE_PAGES.with(|cell| {
+        let mut pages = cell.borrow_mut();
+        query_write_watch_locked(first, last, 0, &mut pages).map(|()| !pages.is_empty())
+    });
+    let Some(has_pages) = queried else {
         return false;
     };
-    if !pages.is_empty() {
+    if has_pages {
         // Assign the timestamp with the stripes held, in reset order.
         let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = journal_record_and_read_marked(&pages, now, 0, 0, true, None);
+        WRITE_PAGES.with(|cell| {
+            let pages = cell.borrow();
+            let _ = journal_record_and_read_marked(&pages, now, 0, 0, true, None);
+        });
     }
     drop(ww);
     true
@@ -990,7 +1005,11 @@ fn writes_marked_into(
             return Some(asked);
         }
     }
-    let Some(pages) = query_write_watch_locked(first, last, 1) else {
+    let queried = WRITE_PAGES.with(|cell| {
+        let mut pages = cell.borrow_mut();
+        query_write_watch_locked(first, last, 1, &mut pages).map(|()| pages.is_empty())
+    });
+    let Some(empty) = queried else {
         drop(ww);
         if !guarded {
             return None;
@@ -1002,12 +1021,15 @@ fn writes_marked_into(
     #[cfg(feature = "diagnostics")]
     calls::covered(first, last, start, end);
     let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
-    if pages.is_empty() {
+    if empty {
         drop(ww);
         journal_read_range_into(first, last, marks, out);
         return Some(now);
     }
-    let fresh = journal_record_and_read_marked(&pages, now, first, last, true, marks);
+    let fresh = WRITE_PAGES.with(|cell| {
+        let pages = cell.borrow();
+        journal_record_and_read_marked(&pages, now, first, last, true, marks)
+    });
     out.extend(fresh);
     drop(ww);
     Some(now)
