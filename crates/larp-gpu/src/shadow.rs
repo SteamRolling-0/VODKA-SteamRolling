@@ -2802,6 +2802,7 @@ impl Shadow {
         // been refreshed since, and keeps the bytes taken then).
         let first = self.inside(address, len);
         let mut parts = Vec::new();
+        let mut spare = Vec::new();
         let mut split = false;
         for &(a, e) in pending.iter() {
             // (Most declared ranges lie elsewhere in the copy. A closed
@@ -2814,20 +2815,24 @@ impl Shadow {
                 parts.push(first);
                 split = true;
             }
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
+            // Overlapping declarations can split the snapshot into several
+            // pieces. Reuse the previous pass's vector instead of allocating
+            // a new rest buffer for every overlap (dispatches often declare
+            // the same large heap through many overlapping views).
+            spare.clear();
+            for &(from, to) in &parts {
                 if e <= from || a >= to {
-                    rest.push((from, to));
+                    spare.push((from, to));
                     continue;
                 }
                 if from < a {
-                    rest.push((from, a));
+                    spare.push((from, a));
                 }
                 if e < to {
-                    rest.push((e, to));
+                    spare.push((e, to));
                 }
             }
-            parts = rest;
+            std::mem::swap(&mut parts, &mut spare);
         }
         pending.push(range);
         let taken: usize = if split {
@@ -3396,7 +3401,9 @@ impl Shadow {
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
-                if let Some((now, written)) = crate::watch::writes_marked(first, last, true, None) {
+                let copied = WATCH_SCRATCH.with(|cell| {
+                    let mut written = cell.borrow_mut();
+                    let now = crate::watch::writes_marked_into(first, last, true, None, &mut written)?;
                     if self.watched.load(Ordering::Relaxed) == 0 {
                         let _ = self.watched.compare_exchange(
                             0,
@@ -3425,6 +3432,9 @@ impl Shadow {
                         add(C::Checked, asked as u64);
                         add(C::Unchanged, asked.saturating_sub(copied) as u64);
                     }
+                    Some(copied)
+                });
+                if let Some(copied) = copied {
                     bytes += copied;
                     continue;
                 }
@@ -3550,9 +3560,15 @@ impl Shadow {
                 marks.clear();
             }
 
-            if let Some((now, written)) =
-                crate::watch::writes_marked(from, to, false, skip.then_some(&mut marks))
-            {
+            let copied = WATCH_SCRATCH.with(|cell| {
+                let mut written = cell.borrow_mut();
+                let now = crate::watch::writes_marked_into(
+                    from,
+                    to,
+                    false,
+                    skip.then_some(&mut marks),
+                    &mut written,
+                )?;
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -3587,6 +3603,9 @@ impl Shadow {
                     add(C::Checked, (to - from) as u64);
                     add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
                 }
+                Some(copied)
+            });
+            if let Some(copied) = copied {
                 return copied;
             }
 
