@@ -199,6 +199,23 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::
     Some((buffer, placed))
 }
 
+/// Resets a creator election if heap creation unwinds, so waiters cannot be stranded.
+struct Making<'a, H> {
+    slabs: &'a Mutex<Slabs<H>>,
+    ready: &'a Condvar,
+    active: bool,
+}
+
+impl<H> Drop for Making<'_, H> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+            state.making = false;
+            self.ready.notify_all();
+        }
+    }
+}
+
 /// Places a copy while keeping the slab mutex out of `CreateHeap`.
 ///
 /// A single creator is elected when the current heap cannot fit a request.
@@ -239,9 +256,11 @@ fn place_outside_lock<H: Clone>(
 
         state.making = true;
         drop(state);
+        let mut making = Making { slabs, ready, active: true };
         let heap = make.take().expect("a slab heap is made at most once")();
         state = slabs.lock().unwrap_or_else(|e| e.into_inner());
         state.making = false;
+        making.active = false;
 
         let placed = if let Some(heap) = heap
             && may_grow(state.counts.live.load(Relaxed), state.counts.kept.load(Relaxed), bytes)
@@ -356,6 +375,23 @@ mod tests {
             drop((first, second));
         });
         drop(seed);
+    }
+
+    #[test]
+    fn panicking_heap_creation_does_not_strand_waiters() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> { counts: c, now: None, making: false });
+        let ready = Condvar::new();
+        let failed = catch_unwind(AssertUnwindSafe(|| {
+            place_outside_lock(ALIGN, &slabs, &ready, || panic!("simulated heap creation panic"))
+        }));
+        assert!(failed.is_err());
+        assert!(!slabs.lock().unwrap_or_else(|e| e.into_inner()).making);
+        let placed = place_outside_lock(ALIGN, &slabs, &ready, || Some(7))
+            .expect("a later creator must proceed after the panic");
+        assert_eq!((placed.0, placed.1), (7, 0));
     }
 
     #[test]
