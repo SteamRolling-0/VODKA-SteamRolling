@@ -47,8 +47,8 @@ pub struct MemoryWrite {
 }
 
 /// A table UAV descriptor that a shader may write through. `entry` is a
-/// zero-based 32-byte descriptor index; u32::MAX means every used UAV entry
-/// of that root table, because its descriptor index is dynamic or unknown.
+/// zero-based 32-byte descriptor index; u32::MAX means retain broad write
+/// tracking for the entire root table because its index is dynamic or unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TableUavWrite {
     pub slot: u8,
@@ -156,7 +156,7 @@ fn note_root_descriptor_slots(source: &Source, layout: &[RootParam], slots: &mut
 }
 
 /// Finds the table entry behind a descriptor store. A dynamic index is
-/// deliberately widened to every used UAV entry in that one root table.
+/// deliberately left on broad write tracking for that one root table.
 fn note_table_uav_writes(
     source: &Source,
     layout: &[RootParam],
@@ -195,7 +195,7 @@ fn note_table_uav_writes(
                     continue;
                 }
                 // A descriptor built directly from a table base is not
-                // necessarily tied to one table entry; retain all used UAVs.
+                // tied to one exact entry; keep this table on broad tracking.
                 (param.slot, ALL_TABLE_UAV_ENTRIES)
             }
             _ => continue,
