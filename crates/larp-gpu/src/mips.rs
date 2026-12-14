@@ -2153,6 +2153,22 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// submissions running at the drop have finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 3;
 
+/// Retire the completed, sufficiently old prefix of the dropped-texture queue.
+/// Entries are appended under the MIPS lock with nondecreasing submission and
+/// frame counters, so a later entry can never expire before an earlier one.
+fn retire_going(going: &mut VecDeque<(u64, u64, u64)>, finished: u64, frame: u64) -> u64 {
+    let mut retired_bytes = 0u64;
+    while going.front().is_some_and(|&(started, at, _)| {
+        finished >= started && frame.saturating_sub(at) >= GOING_FRAMES
+    }) {
+        if let Some((_, _, bytes)) = going.pop_front() {
+            retired_bytes = retired_bytes.saturating_add(bytes);
+        }
+    }
+    retired_bytes
+}
+
+
 /// A texture of the store.
 struct Stored {
     hosted: Arc<Hosted>,
@@ -2179,6 +2195,8 @@ struct Store {
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
+    /// Bytes in `going`: updated with each queue push and FIFO retirement.
+    going_bytes: u64,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
@@ -2274,7 +2292,9 @@ impl Store {
         }
         self.looked = Some(frame);
         let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        let retired_bytes = retire_going(&mut self.going, finished, frame);
+        debug_assert!(self.going_bytes >= retired_bytes);
+        self.going_bytes = self.going_bytes.saturating_sub(retired_bytes);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
@@ -2283,13 +2303,13 @@ impl Store {
         };
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
+
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
+        let mut free = heaps.saturating_sub(taken) + self.going_bytes;
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
@@ -2337,6 +2357,7 @@ impl Store {
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        self.going_bytes = self.going_bytes.saturating_add(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
@@ -4125,5 +4146,209 @@ mod read_pool_tests {
         // SAFETY: as above.
         unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
         assert!(next.cap >= next.len);
+    }
+}
+
+#[cfg(test)]
+mod going_tests {
+    use super::retire_going;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn retires_only_the_prefix_that_is_both_finished_and_old_enough() {
+        let mut going = VecDeque::from([
+            (2, 1, 100),
+            (4, 2, 200),
+            (5, 3, 300),
+        ]);
+
+        assert_eq!(retire_going(&mut going, 2, 4), 100);
+        assert_eq!(going, VecDeque::from([(4, 2, 200), (5, 3, 300)]));
+
+        assert_eq!(retire_going(&mut going, 4, 5), 200);
+        assert_eq!(going, VecDeque::from([(5, 3, 300)]));
+
+        assert_eq!(retire_going(&mut going, 5, 6), 300);
+        assert!(going.is_empty());
+    }
+
+    #[test]
+    fn a_recent_oldest_entry_keeps_newer_entries_queued() {
+        let mut going = VecDeque::from([
+            (1, 10, 100),
+            (1, 11, 200),
+        ]);
+
+        assert_eq!(retire_going(&mut going, 1, 12), 0);
+        assert_eq!(going, VecDeque::from([(1, 10, 100), (1, 11, 200)]));
+
+        assert_eq!(retire_going(&mut going, 1, 13), 100);
+        assert_eq!(going, VecDeque::from([(1, 11, 200)]));
+    }
+}
+
+#[cfg(test)]
+mod compaction_rank_tests {
+    use super::heap_ranks;
+
+    #[test]
+    fn heap_rank_index_preserves_sparse_order_and_first_match() {
+        let sparse = [0x90, 0x30, 0x70, 0x90];
+        let ranks = heap_ranks(&sparse);
+        assert_eq!(ranks.len(), 3);
+        assert_eq!(ranks.get(&0x90), Some(&0));
+        assert_eq!(ranks.get(&0x30), Some(&1));
+        assert_eq!(ranks.get(&0x70), Some(&2));
+        assert_eq!(ranks.get(&0x11), None);
+    }
+
+    #[test]
+    fn empty_sparse_heap_list_has_no_candidates() {
+        assert!(heap_ranks(&[]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod kept_limit_tests {
+    use super::{compaction_pressure, kept_limit};
+
+    #[test]
+    fn heap_scans_require_pressure_or_an_explicit_override() {
+        let target = 7000 << 20;
+        assert_eq!(compaction_pressure(None, false), None);
+        assert_eq!(compaction_pressure(None, true), Some(false));
+        assert_eq!(compaction_pressure(Some((target - (256 << 20), target)), false), None);
+        assert_eq!(compaction_pressure(Some((target - 1, target)), false), Some(false));
+        assert_eq!(compaction_pressure(Some((target + 1, target)), false), Some(true));
+        assert_eq!(compaction_pressure(Some((0, target)), true), Some(false));
+    }
+
+    #[test]
+    fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
+        assert_eq!(kept_limit(0, None), 128 << 20);
+        assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
+        assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
+        assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
+        assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+    }
+}
+
+#[cfg(test)]
+mod read_pool_tests {
+    use super::{POOL_BYTES, POOL_CLASSES, Pool, class_of};
+
+    #[test]
+    fn a_read_takes_the_power_of_two_class_that_holds_it() {
+        assert_eq!(class_of(1), Some((0, 4096)));
+        assert_eq!(class_of(4096), Some((0, 4096)));
+        assert_eq!(class_of(4097), Some((1, 8192)));
+        assert_eq!(class_of(3 << 20), Some((10, 4 << 20)));
+        assert_eq!(class_of(1 << (12 + POOL_CLASSES - 1)), Some((POOL_CLASSES - 1, 1 << (12 + POOL_CLASSES - 1))));
+        assert_eq!(class_of((1 << (12 + POOL_CLASSES - 1)) + 1), None);
+    }
+
+    #[test]
+    fn blocks_given_back_are_taken_again_by_their_class_up_to_the_cap() {
+        let mut pool = Pool::new();
+        assert_eq!(pool.take(3, 32 << 10), None);
+        assert!(pool.give(3, 32 << 10, 0x1000));
+        assert!(pool.give(3, 32 << 10, 0x2000));
+        assert_eq!(pool.bytes, 64 << 10);
+        // Another class has none.
+        assert_eq!(pool.take(4, 64 << 10), None);
+        assert_eq!(pool.take(3, 32 << 10), Some(0x2000));
+        assert_eq!(pool.take(3, 32 << 10), Some(0x1000));
+        assert_eq!(pool.take(3, 32 << 10), None);
+        assert_eq!(pool.bytes, 0);
+        // Past the cap, the caller frees the block.
+        let big = POOL_BYTES / 2;
+        assert!(pool.give(15, big, 0x10_0000));
+        assert!(pool.give(15, big, 0x20_0000));
+        assert!(!pool.give(0, 4096, 0x3000));
+        assert_eq!(pool.bytes, POOL_BYTES);
+    }
+
+    /// A buffer's bytes outlive the map's reference while a request holds
+    /// them, and go back to the pool only with the last.
+    #[test]
+    fn a_pooled_block_goes_back_with_its_last_reference() {
+        let memory = super::Memory::for_read(10_000);
+        assert_eq!(memory.len, 10_000);
+        let held = memory.clone();
+        drop(memory);
+        // SAFETY: the held reference keeps the block; it is ours to write.
+        unsafe { std::ptr::write_bytes(held.at, 0x5A, held.len) };
+        drop(held);
+        // A second buffer of the class works whether it reuses the block or not.
+        let next = super::Memory::for_read(9_000);
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
+        assert!(next.cap >= next.len);
+    }
+}
+
+
+#[cfg(test)]
+mod slice_group_tests {
+    use super::*;
+
+    fn plain(
+        groups: &SliceGroups<(u32, u32)>,
+    ) -> Vec<(u32, Vec<(u32, u32)>)> {
+        groups
+            .iter()
+            .map(|(slice, parts)| (*slice, parts.iter().copied().collect()))
+            .collect()
+    }
+
+    #[test]
+    fn groups_in_slice_order_and_preserves_each_slices_part_order() {
+        let mut parts = smallvec::SmallVec::<[(u32, u32); 4]>::new();
+        parts.extend([(2, 0), (0, 3), (1, 1), (2, 1), (0, 4), (1, 2)]);
+        let grouped = group_by_slice(parts, |part| part.0);
+        assert_eq!(
+            plain(&grouped),
+            vec![
+                (0, vec![(0, 3), (0, 4)]),
+                (1, vec![(1, 1), (1, 2)]),
+                (2, vec![(2, 0), (2, 1)]),
+            ],
+        );
+        assert_eq!(grouped.capacity(), 4, "three slice groups should stay inline");
+        assert!(grouped.iter().all(|(_, parts)| parts.capacity() == 4));
+    }
+
+    #[test]
+    fn single_slice_keeps_input_order_and_moves_the_batch_inline() {
+        let mut parts = smallvec::SmallVec::<[(u32, u32); 4]>::new();
+        parts.extend([(5, 2), (5, 0), (5, 1)]);
+        let grouped = group_by_slice(parts, |part| part.0);
+        assert_eq!(plain(&grouped), vec![(5, vec![(5, 2), (5, 0), (5, 1)])]);
+        assert_eq!(grouped.capacity(), 4);
+        assert_eq!(grouped[0].1.capacity(), 4);
+    }
+
+    #[test]
+    fn many_slices_spill_both_levels_without_changing_order() {
+        let mut parts = smallvec::SmallVec::<[(u32, u32); 4]>::new();
+        for slice in (0..12).rev() {
+            for item in 0..6 {
+                parts.push((slice, item));
+            }
+        }
+        let grouped = group_by_slice(parts, |part| part.0);
+        let expected = (0..12)
+            .map(|slice| (slice, (0..6).map(|item| (slice, item)).collect()))
+            .collect::<Vec<_>>();
+        assert_eq!(plain(&grouped), expected);
+        assert!(grouped.capacity() > 4, "more than four slices should spill the outer group list");
+        assert!(grouped.iter().all(|(_, parts)| parts.capacity() > 4),
+            "six parts per slice should spill each inner list");
+    }
+
+    #[test]
+    fn empty_input_has_no_groups() {
+        let parts = smallvec::SmallVec::<[(u32, u32); 4]>::new();
+        assert!(group_by_slice(parts, |part| part.0).is_empty());
     }
 }
