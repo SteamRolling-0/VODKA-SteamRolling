@@ -6747,7 +6747,6 @@ mod taken_memory_tests {
     use super::*;
 
     #[test]
-    #[test]
     fn outside_into_reuses_its_output_buffer() {
         let mut skip = vec![(6, 8), (2, 4)];
         let mut out = vec![(99, 100)];
@@ -6762,6 +6761,7 @@ mod taken_memory_tests {
         assert!(out.capacity() >= capacity);
     }
 
+    #[test]
     fn outside_ranges_keeps_writes_across_gaps_and_skips_nested_writes() {
         let ranges = [(2, 5), (8, 10), (12, 20), (21, 24), (30, 36)];
         let busy = vec![(31, 33), (8, 9), (3, 14), (20, 21), (15, 17), (16, 19), (23, 30), (0, 2)];
