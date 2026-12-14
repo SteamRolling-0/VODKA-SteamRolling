@@ -4369,6 +4369,116 @@ pub(crate) struct Drained {
     pub(crate) mirrors: Vec<u64>,
     /// Slots made again whatever their record (`LARP_FILLED_LEVELS`).
     pub(crate) remakes: Vec<u64>,
+    /// Empty pending-upload storage retained for the next drain.
+    pending_spare: Vec<Pending>,
+}
+
+#[derive(Default)]
+struct DrainScratch {
+    pending: Vec<Pending>,
+    uploads: Vec<Upload>,
+    unbind: Vec<(u64, Arc<Hosted>)>,
+    mirrors: Vec<u64>,
+    remakes: Vec<u64>,
+}
+
+/// Bound the aggregate per-thread scratch retained by texture-event drains.
+const DRAIN_SCRATCH_MAX_BYTES: usize = 512 << 10;
+thread_local! {
+    static DRAIN_SCRATCH: std::cell::RefCell<DrainScratch> =
+        const { std::cell::RefCell::new(DrainScratch {
+            pending: Vec::new(),
+            uploads: Vec::new(),
+            unbind: Vec::new(),
+            mirrors: Vec::new(),
+            remakes: Vec::new(),
+        }) };
+}
+
+fn drain_scratch_bytes(scratch: &DrainScratch) -> usize {
+    scratch.pending.capacity().saturating_mul(std::mem::size_of::<Pending>())
+        .saturating_add(scratch.uploads.capacity().saturating_mul(std::mem::size_of::<Upload>()))
+        .saturating_add(scratch.unbind.capacity().saturating_mul(std::mem::size_of::<(u64, Arc<Hosted>)>()))
+        .saturating_add(scratch.mirrors.capacity().saturating_mul(std::mem::size_of::<u64>()))
+        .saturating_add(scratch.remakes.capacity().saturating_mul(std::mem::size_of::<u64>()))
+}
+
+fn retain_drain_scratch(mut scratch: DrainScratch) {
+    // Drop every Pending/Upload resource reference and every nested copy
+    // allocation before retaining only the outer vector capacities.
+    scratch.pending.clear();
+    scratch.uploads.clear();
+    scratch.unbind.clear();
+    scratch.mirrors.clear();
+    scratch.remakes.clear();
+    let bytes = drain_scratch_bytes(&scratch);
+    if bytes > DRAIN_SCRATCH_MAX_BYTES {
+        return;
+    }
+    DRAIN_SCRATCH.with(|slot| {
+        let mut spare = slot.borrow_mut();
+        if bytes > drain_scratch_bytes(&spare) {
+            *spare = scratch;
+        }
+    });
+}
+
+/// Recycle a drained batch after its uploads and slot operations have run.
+pub(crate) fn recycle_drained(mut drained: Drained) {
+    retain_drain_scratch(DrainScratch {
+        pending: std::mem::take(&mut drained.pending_spare),
+        uploads: std::mem::take(&mut drained.uploads),
+        unbind: std::mem::take(&mut drained.unbind),
+        mirrors: std::mem::take(&mut drained.mirrors),
+        remakes: std::mem::take(&mut drained.remakes),
+    });
+}
+
+#[cfg(test)]
+mod drain_scratch_tests {
+    use super::{drain_scratch_bytes, retain_drain_scratch, DrainScratch, DRAIN_SCRATCH_MAX_BYTES};
+    use std::sync::Arc;
+
+    #[test]
+    fn completed_drain_releases_entries_and_retains_bounded_vector_storage() {
+        let mut scratch = DrainScratch::default();
+        scratch.pending = Vec::with_capacity(32);
+        scratch.uploads = Vec::with_capacity(32);
+        scratch.unbind = Vec::with_capacity(32);
+        scratch.mirrors = Vec::with_capacity(32);
+        scratch.remakes = Vec::with_capacity(32);
+        let bytes = drain_scratch_bytes(&scratch);
+        assert!(bytes > 0 && bytes <= DRAIN_SCRATCH_MAX_BYTES);
+        retain_drain_scratch(scratch);
+        DRAIN_SCRATCH.with(|slot| {
+            let retained = slot.borrow();
+            assert!(retained.pending.is_empty());
+            assert!(retained.uploads.is_empty());
+            assert!(retained.unbind.is_empty());
+            assert!(retained.mirrors.is_empty());
+            assert!(retained.remakes.is_empty());
+            assert!(drain_scratch_bytes(&retained) >= bytes);
+        });
+    }
+
+    #[test]
+    fn unusually_large_drain_scratch_is_not_retained() {
+        let mut scratch = DrainScratch::default();
+        scratch.pending = Vec::with_capacity(DRAIN_SCRATCH_MAX_BYTES);
+        assert!(drain_scratch_bytes(&scratch) > DRAIN_SCRATCH_MAX_BYTES);
+        // The retention helper discards this local allocation rather than
+        // replacing the normal bounded thread-local spare.
+        let normal = DrainScratch {
+            pending: Vec::with_capacity(1),
+            ..DrainScratch::default()
+        };
+        retain_drain_scratch(normal);
+        retain_drain_scratch(scratch);
+        DRAIN_SCRATCH.with(|slot| {
+            assert!(drain_scratch_bytes(&slot.borrow()) <= DRAIN_SCRATCH_MAX_BYTES);
+        });
+        let _ = Arc::<u8>::new(0);
+    }
 }
 
 /// What waits for the submission about to start (`Host::texture_send`):
@@ -4394,9 +4504,10 @@ pub(crate) fn take() -> Option<Drained> {
     if filled_on() {
         filled_watch();
     }
-    let (pending, mut mirrors, unbind, mut remakes) = loop {
+    let mut scratch = DRAIN_SCRATCH.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    loop {
         let taken = with_queue(|q| {
-            let unread: Vec<_> = q.uploads.iter()
+            let unread: smallvec::SmallVec<[Arc<Late>; 8]> = q.uploads.iter()
                 .filter(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading))
                 .map(|p| p.late.clone())
                 .collect();
@@ -4404,35 +4515,40 @@ pub(crate) fn take() -> Option<Drained> {
                 return Err(unread);
             }
             if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() && q.remakes.is_empty() {
-                return Ok(None);
+                return Ok(false);
             }
             q.bytes = 0;
-            Ok(Some((
-                std::mem::take(&mut q.uploads),
-                std::mem::take(&mut q.mirrors),
-                std::mem::take(&mut q.unbind),
-                std::mem::take(&mut q.remakes),
-            )))
+            // Give producers empty vectors immediately, while this drain
+            // works on the previous queue contents without holding QUEUE.
+            std::mem::swap(&mut scratch.pending, &mut q.uploads);
+            std::mem::swap(&mut scratch.mirrors, &mut q.mirrors);
+            std::mem::swap(&mut scratch.unbind, &mut q.unbind);
+            std::mem::swap(&mut scratch.remakes, &mut q.remakes);
+            Ok(true)
         });
         match taken {
-            Ok(taken) => break taken?,
+            Ok(true) => break,
+            Ok(false) => {
+                retain_drain_scratch(scratch);
+                return None;
+            }
             Err(unread) => {
                 for late in &unread {
                     read_late(late, true);
                 }
             }
         }
-    };
+    }
     add(DRAINS, 1);
     // These are requests to remake the *current* record, not snapshots.
     // Both lists are processed as By::Drain after all uploads, with no
     // publication in between. Keep each slot's first request. Uploads,
     // unbinds, mip exchanges and later due flips are independent events.
-    distinct_handles(&mut mirrors, Some(&mut remakes));
-    let mut uploads = Vec::with_capacity(pending.len());
+    distinct_handles(&mut scratch.mirrors, Some(&mut scratch.remakes));
+    scratch.uploads.reserve(scratch.pending.len());
     #[cfg(feature = "diagnostics")]
     let now = crate::frame::current();
-    for p in pending {
+    for p in scratch.pending.drain(..) {
         let late = p.late;
         late.hosted.queued.fetch_sub(1, Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -4446,11 +4562,17 @@ pub(crate) fn take() -> Option<Drained> {
         {
             add(COPIES, f.parts.len() as u64);
         }
-        uploads.push(Upload { hosted: late.hosted.clone(), from });
+        scratch.uploads.push(Upload { hosted: late.hosted.clone(), from });
     }
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);
-    Some(Drained { unbind, uploads, mirrors, remakes })
+    Some(Drained {
+        unbind: std::mem::take(&mut scratch.unbind),
+        uploads: std::mem::take(&mut scratch.uploads),
+        mirrors: std::mem::take(&mut scratch.mirrors),
+        remakes: std::mem::take(&mut scratch.remakes),
+        pending_spare: std::mem::take(&mut scratch.pending),
+    })
 }
 
 /// The host state of the registry's textures after a drain.

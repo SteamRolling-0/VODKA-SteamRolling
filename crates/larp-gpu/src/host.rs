@@ -8939,10 +8939,10 @@ impl Host {
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
-    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained, coalesce: Option<&mut PreludeSends>) {
+    fn texture_drain(&self, number: u64, mut drained: crate::texevents::Drained, coalesce: Option<&mut PreludeSends>) {
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
-        for (handle, hosted) in drained.unbind {
+        for (handle, hosted) in drained.unbind.drain(..) {
             crate::texevents::linger(handle, hosted, number);
         }
         // Each texture moves once to the copy state and once out of it.
@@ -9037,15 +9037,16 @@ impl Host {
         // Until this submission has finished (it is counted started).
         // Each arena buffer once: uploads share them (larpcity/larp#5399).
         retire_unique_upload_buffers(
-            drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
+            drained.uploads.drain(..).filter_map(|upload| upload.buffer()),
         );
-        for handle in drained.mirrors {
+        for handle in drained.mirrors.drain(..) {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
         }
         // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
-        for handle in drained.remakes {
+        for handle in drained.remakes.drain(..) {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
         }
+        crate::texevents::recycle_drained(drained);
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
