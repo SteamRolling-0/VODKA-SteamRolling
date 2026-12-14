@@ -5371,7 +5371,9 @@ fn closed_in_line(closed: &[Closed]) -> impl Iterator<Item = (usize, usize, usiz
 /// still in the air declared it is said (`crate::shadow::RACE` 0), and
 /// ranges that were released twice are counted (1) either way.
 fn release(flight: &Flight) {
-    let mut all: Vec<Declared> = flight.back.clone();
+    // Most flights touch only a handful of host copies. Clone their small
+    // declared batches inline, spilling only for larger flights.
+    let mut all: smallvec::SmallVec<[Declared; 4]> = flight.back.iter().cloned().collect();
     for (shadow, ranges, _) in &flight.closed {
         match all.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
             Some((_, list)) => {
@@ -5392,7 +5394,7 @@ fn release(flight: &Flight) {
     }
     #[cfg(feature = "diagnostics")]
     {
-        let open: Vec<(&std::sync::Arc<crate::shadow::Shadow>, (usize, usize))> = all
+        let open: smallvec::SmallVec<[(&std::sync::Arc<crate::shadow::Shadow>, (usize, usize)); 8]> = all
             .iter()
             .flat_map(|(shadow, ranges)| ranges.iter().map(move |&range| (shadow, range)))
             .filter(|(shadow, range)| !shadow.holds(*range))
