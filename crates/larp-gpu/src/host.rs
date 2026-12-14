@@ -7460,7 +7460,7 @@ fn relay_hand_back(back: &[Declared]) {
         for ((shadow, from, to), found) in work.iter().zip(found) {
             let mut written = 0;
             for (at, n) in found {
-                written += shadow.relay_merge(at, n, now, title, runs, failed);
+                written += shadow.relay_merge(at, n, now, title);
             }
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -7952,7 +7952,7 @@ fn hand_back(back: &[Declared]) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
         for ((shadow, from, to), found) in work.iter().zip(found) {
-            let written = shadow.copy_back_with(*from, to - from, found, title, runs, failed);
+            let written = shadow.copy_back_with(*from, to - from, found);
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(*from, to - from, written);
@@ -10971,7 +10971,7 @@ impl Host {
                 // SAFETY: the mapping of the fetched bytes, `total` of
                 // them; the copy into it has run.
                 let gpu = unsafe { std::slice::from_raw_parts((*data + at as usize) as *const u8, hi - lo) };
-                let merged = plan.ranges[i].shadow.card_merge(lo, gpu, title, runs, failed);
+                let merged = plan.ranges[i].shadow.card_merge(lo, gpu, title);
                 written[i] += merged;
             }
         }
