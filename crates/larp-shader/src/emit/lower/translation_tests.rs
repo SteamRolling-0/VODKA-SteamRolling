@@ -623,15 +623,16 @@ mod scalar_buffer_load_tests {
         assert_eq!(scalar_buffer_load_count(0x0B, 8, ResourceType::Srv, false), x1 + 1, "SRV x8");
         assert_eq!(scalar_buffer_load_count(0x0C, 16, ResourceType::Srv, false), x1 + 3, "SRV x16");
 
-        // Table CBVs use cbufferLoadLegacy for each scalar dword; they must not
-        // be mistaken for raw-buffer calls or compared with the SRV batch counts.
-        for (op, count) in [(0x08, 1), (0x09, 2), (0x0A, 4), (0x0B, 8), (0x0C, 16)] {
-            assert_eq!(
-                scalar_buffer_load_count(op, count, ResourceType::Cbv, false),
-                usize::from(count),
-                "CBV x{count}"
-            );
-        }
+        // Table CBVs use cbufferLoadLegacy, which returns a 16-byte row.
+        // The fixture has one fixed descriptor/setup read, so compare the
+        // incremental number of rows rather than assuming the absolute count
+        // is just the number of SMEM instructions.
+        let cbv_x1 = scalar_buffer_load_count(0x08, 1, ResourceType::Cbv, false);
+        assert!(cbv_x1 > 0, "CBV baseline must emit a constant-buffer read");
+        assert_eq!(scalar_buffer_load_count(0x09, 2, ResourceType::Cbv, false), cbv_x1, "CBV x2");
+        assert_eq!(scalar_buffer_load_count(0x0A, 4, ResourceType::Cbv, false), cbv_x1, "CBV x4");
+        assert_eq!(scalar_buffer_load_count(0x0B, 8, ResourceType::Cbv, false), cbv_x1 + 1, "CBV x8");
+        assert_eq!(scalar_buffer_load_count(0x0C, 16, ResourceType::Cbv, false), cbv_x1 + 3, "CBV x16");
 
         // Resource-heap SRVs retain the same vectorized raw-load path, with a
         // separately emitted, guarded CBV fallback that is intentionally not counted.
