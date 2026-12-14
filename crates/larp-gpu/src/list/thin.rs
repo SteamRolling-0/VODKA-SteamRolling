@@ -1961,7 +1961,9 @@ fn translate_inner<const PROFILE_COMMANDS: bool>(
             if back.host.is_some() && !skip {
                 back.state.lock().unwrap_or_else(|e| e.into_inner()).upload_block(place, size);
             }
-            if PROFILE_COMMANDS { note_command_time(started, op, calls, &mut slowest_command); }
+            if PROFILE_COMMANDS {
+                note_command_time(started, op, calls, &mut slowest_command);
+            }
             continue;
         }
         if skip && op != CLOSE && op != RESET {
