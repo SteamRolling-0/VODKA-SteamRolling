@@ -511,13 +511,21 @@ mod scalar_buffer_load_tests {
         });
         let function_id = function_id.unwrap_or_else(|| panic!("DXIL function {name:?} not found"));
         let mut calls = 0;
+        let mut call_records = Vec::new();
         dxil_records(dxil, |block, code, ops| {
             // LLVM 3.7 CALL records store [attributes, calling convention,
             // function type, callee value, arguments...].
-            if block == 12 && code == 34 && ops.get(3) == Some(&function_id) {
-                calls += 1;
+            if block == 12 && code == 34 {
+                call_records.push(ops.to_vec());
+                if ops.get(3) == Some(&function_id) {
+                    calls += 1;
+                }
             }
         });
+        assert!(
+            calls != 0,
+            "no decoded call to {name:?} (function value {function_id}); CALL records: {call_records:?}"
+        );
         calls
     }
 
