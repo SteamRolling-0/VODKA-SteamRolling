@@ -12304,6 +12304,24 @@ impl Drop for HostList {
     }
 }
 
+/// Combines overlapping or adjacent half-open GPU-write ranges without
+/// widening across a gap. Overflow is rejected so callers retain separate steps.
+fn merge_gpu_write_range(
+    previous: (usize, usize),
+    next: (usize, usize),
+) -> Option<(usize, usize)> {
+    let (previous_start, previous_len) = previous;
+    let (next_start, next_len) = next;
+    let previous_end = previous_start.checked_add(previous_len)?;
+    let next_end = next_start.checked_add(next_len)?;
+    if previous_end < next_start || next_end < previous_start {
+        return None;
+    }
+    let start = previous_start.min(next_start);
+    let end = previous_end.max(next_end);
+    Some((start, end - start))
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -13406,24 +13424,6 @@ impl HostList {
         }
     }
 
-    /// Combines overlapping or adjacent half-open ranges without widening
-    /// across a gap. Overflow is rejected so callers retain separate steps.
-    fn merge_gpu_write_range(
-        previous: (usize, usize),
-        next: (usize, usize),
-    ) -> Option<(usize, usize)> {
-        let (previous_start, previous_len) = previous;
-        let (next_start, next_len) = next;
-        let previous_end = previous_start.checked_add(previous_len)?;
-        let next_end = next_start.checked_add(next_len)?;
-        if previous_end < next_start || next_end < previous_start {
-            return None;
-        }
-        let start = previous_start.min(next_start);
-        let end = previous_end.max(next_end);
-        Some((start, end - start))
-    }
-
     /// Shaders of the list write `[address, address + len)` of a buffer's
     /// host copy: copied back into title memory once the list has run.
     pub(crate) fn defer_gpu_write(
@@ -13441,7 +13441,7 @@ impl HostList {
             deferred.copies.last_mut()
             && std::sync::Arc::ptr_eq(previous, shadow)
             && let Some((start, merged_len)) =
-                Self::merge_gpu_write_range((*previous_address, *previous_len), (address, len))
+                merge_gpu_write_range((*previous_address, *previous_len), (address, len))
         {
             *previous_address = start;
             *previous_len = merged_len;
@@ -18758,7 +18758,7 @@ mod removal_report_tests {
 
 #[cfg(test)]
 mod gpu_write_range_tests {
-    use super::HostList::merge_gpu_write_range;
+    use super::merge_gpu_write_range;
 
     #[test]
     fn merges_identical_overlapping_and_adjacent_ranges() {
