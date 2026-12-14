@@ -25,6 +25,10 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
+use crate::shadow::UploadUnavailable;
+
+/// A missing copy may have a defined fallback; a refused first upload must drop the bind.
+type Lookup<T> = Result<Option<T>, UploadUnavailable>;
 
 mod water;
 
@@ -785,7 +789,7 @@ impl Memo {
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
     /// found and kept, borrowed without cloning the `Arc`.
     #[track_caller]
-    fn find_ref(&mut self, address: u64, len: u64, asker: Asker) -> Option<&std::sync::Arc<crate::shadow::Shadow>> {
+    fn find_ref(&mut self, address: u64, len: u64, asker: Asker) -> Lookup<&std::sync::Arc<crate::shadow::Shadow>> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
@@ -810,9 +814,9 @@ impl Memo {
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
-            return Some(fed);
+            return Ok(Some(fed));
         }
-        let end = address.checked_add(len.max(1))?;
+        let Some(end) = address.checked_add(len.max(1)) else { return Ok(None) };
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
         let frame = crate::frame::current();
@@ -854,7 +858,7 @@ impl Memo {
                 );
             }
             shadow.used_again();
-            return self.range_shadows[0].as_ref();
+            return Ok(self.range_shadows[0].as_ref());
         }
         if self.slots.is_empty() {
             self.slots.resize_with(MEMO_SLOTS, || None);
@@ -881,7 +885,7 @@ impl Memo {
                 );
             }
             shadow.used_again();
-            return self.slots[i].as_ref().map(|(_, _, s)| s);
+            return Ok(self.slots[i].as_ref().map(|(_, _, s)| s));
         }
         #[cfg(feature = "diagnostics")]
         drawstat::add(
@@ -891,7 +895,7 @@ impl Memo {
             },
             1,
         );
-        let (found, from, until, entry_end) = crate::shadow::find_with_span(address, len)?;
+        let Some((found, from, until, entry_end)) = crate::shadow::try_find_with_span(address, len)? else { return Ok(None) };
         // If `find_with_span` returned a real buffer span (more than this single byte),
         // insert at front of the MRU range array so subsequent offsets in the same buffer hit O(1).
         if until > address.saturating_add(1) {
@@ -905,20 +909,20 @@ impl Memo {
             }
             self.range_bounds[0] = (from, until, entry_end);
             self.range_shadows[0] = Some(found);
-            return self.range_shadows[0].as_ref();
+            return Ok(self.range_shadows[0].as_ref());
         }
         if self.slots[i].is_none() {
             self.filled += 1;
         }
         self.slots[i] = Some((address, len, found));
-        self.slots[i].as_ref().map(|(_, _, s)| s)
+        Ok(self.slots[i].as_ref().map(|(_, _, s)| s))
     }
 
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
     /// found and kept.
     #[track_caller]
     fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
-        self.find_ref(address, len, asker).cloned()
+        self.find_ref(address, len, asker).ok().flatten().cloned()
     }
 }
 
