@@ -2294,6 +2294,18 @@ mod queue_tests {
                 ..test_req(packed.len() as u32, bc << 1)
             });
             release::<File>(file.cast()); // The queue owns the remaining reference.
+
+            // Keep file I/O separate from BCPack decoding so a Windows-only
+            // INVALID_DATA result identifies the failing stage.
+            if case == "bc4" {
+                let source = read_file_bytes(&request)
+                    .unwrap_or_else(|hr| panic!("BC4 file read failed: HRESULT {hr:#010x}"));
+                assert_eq!(&source[..], packed, "BC4 file bytes differ from fixture");
+                let tables = bcpack_tables().expect("built-in BCPack tables");
+                let mut decoded = vec![0; request.destination_size as usize];
+                bcpack::decode(bc as u8, &source, &mut decoded, tables)
+                    .unwrap_or_else(|error| panic!("BC4 direct decode failed: {error}"));
+            }
             let result = execute(&request, Some(&Destination::Title));
             drop(request);
             (result, out)
