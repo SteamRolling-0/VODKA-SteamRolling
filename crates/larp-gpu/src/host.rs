@@ -12312,6 +12312,10 @@ fn merge_gpu_write_range(
 ) -> Option<(usize, usize)> {
     let (previous_start, previous_len) = previous;
     let (next_start, next_len) = next;
+    // Preserve the existing exact-only deduplication for empty declarations.
+    if previous_len == 0 || next_len == 0 {
+        return (previous == next).then_some(previous);
+    }
     let previous_end = previous_start.checked_add(previous_len)?;
     let next_end = next_start.checked_add(next_len)?;
     if previous_end < next_start || next_end < previous_start {
@@ -18773,6 +18777,13 @@ mod gpu_write_range_tests {
     fn keeps_disjoint_ranges_separate() {
         assert_eq!(merge_gpu_write_range((10, 4), (15, 4)), None);
         assert_eq!(merge_gpu_write_range((15, 4), (10, 4)), None);
+    }
+
+    #[test]
+    fn rejects_empty_ranges_except_exact_duplicates() {
+        assert_eq!(merge_gpu_write_range((10, 0), (10, 0)), Some((10, 0)));
+        assert_eq!(merge_gpu_write_range((10, 0), (10, 4)), None);
+        assert_eq!(merge_gpu_write_range((10, 4), (14, 0)), None);
     }
 
     #[test]
