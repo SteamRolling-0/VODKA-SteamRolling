@@ -186,6 +186,9 @@ struct Lines {
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
 }
 
+/// Most card submissions touch only a few dirty intervals per copy.
+type CardDirtyRanges = smallvec::SmallVec<[(usize, usize); 4]>;
+
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
 struct Card {
@@ -200,7 +203,7 @@ struct Card {
     before: Mutex<Option<ID3D12Resource>>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
-    dirty: Mutex<Vec<(usize, usize)>>,
+    dirty: Mutex<CardDirtyRanges>,
     /// Lock-free hint: true whenever `dirty` may be non-empty (LarpCity #5646).
     has_dirty: AtomicBool,
     /// The offsets that went from `dirty` to the card's side, each with the number of the send that took it
@@ -508,18 +511,18 @@ fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *
 /// `active_sent` hints (LarpCity #5646). Caller must serialize per-card
 /// calls (e.g. under `CARDED`).
 fn take_card_dirty(
-    dirty: &Mutex<Vec<(usize, usize)>>,
+    dirty: &Mutex<CardDirtyRanges>,
     has_dirty: &AtomicBool,
     sent: &Mutex<Vec<(usize, usize, u64)>>,
     has_sent: &AtomicBool,
     active_sent: &AtomicUsize,
     fetched: u64,
     sent_as: u64,
-) -> Vec<(usize, usize)> {
+) -> CardDirtyRanges {
     let dirty_hint = has_dirty.load(Ordering::Acquire);
     let sent_hint = has_sent.load(Ordering::Acquire);
     if !dirty_hint && !sent_hint {
-        return Vec::new();
+        return CardDirtyRanges::new();
     }
     let mut dirty_guard = dirty.lock().unwrap_or_else(|e| e.into_inner());
     has_dirty.store(false, Ordering::Release);
@@ -544,7 +547,7 @@ fn take_card_dirty(
 /// under `dirty`'s lock: a sweep that clears `any_dirty` before this store
 /// finds it set again at the next one ([`card_sweep_due`], LarpCity #5646).
 fn mark_card_dirty(
-    dirty: &Mutex<Vec<(usize, usize)>>,
+    dirty: &Mutex<CardDirtyRanges>,
     has_dirty: &AtomicBool,
     any_dirty: &AtomicBool,
     from: usize,
@@ -573,7 +576,7 @@ fn card_sweep_due(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool {
 
 /// Coalesces overlapping or adjacent half-open ranges in place, retaining
 /// the vector's allocation and discarding empty declarations.
-fn join_ranges_in_place(ranges: &mut Vec<(usize, usize)>) {
+fn join_ranges_in_place(ranges: &mut CardDirtyRanges) {
     ranges.sort_unstable();
     let mut written = 0;
     for read in 0..ranges.len() {
@@ -591,7 +594,7 @@ fn join_ranges_in_place(ranges: &mut Vec<(usize, usize)>) {
     ranges.truncate(written);
 }
 
-pub(crate) fn card_dirty(sent_as: u64) -> smallvec::SmallVec<[(Arc<Shadow>, Vec<(usize, usize)>); 4]> {
+pub(crate) fn card_dirty(sent_as: u64) -> smallvec::SmallVec<[(Arc<Shadow>, CardDirtyRanges); 4]> {
     if !card_sweep_due(&CARD_ANY_DIRTY, &CARD_ACTIVE_SENT) {
         return smallvec::SmallVec::new();
     }
@@ -6576,8 +6579,8 @@ mod card_dirty_tests {
 
     fn card_dirty_from<T>(
         carded: &Mutex<Vec<std::sync::Weak<T>>>,
-        mut take: impl FnMut(&T) -> Vec<(usize, usize)>,
-    ) -> Vec<(Arc<T>, Vec<(usize, usize)>)> {
+        mut take: impl FnMut(&T) -> CardDirtyRanges,
+    ) -> Vec<(Arc<T>, CardDirtyRanges)> {
         let carded = carded.lock().unwrap_or_else(|e| e.into_inner());
         carded
             .iter()
@@ -6592,7 +6595,7 @@ mod card_dirty_tests {
 
     #[test]
     fn take_card_dirty_tracks_dirty_sent_and_active_counter_lifecycle() {
-        let dirty = Mutex::new(Vec::new());
+        let dirty = Mutex::new(CardDirtyRanges::new());
         let has_dirty = AtomicBool::new(false);
         let sent = Mutex::new(Vec::new());
         let has_sent = AtomicBool::new(false);
@@ -6609,7 +6612,7 @@ mod card_dirty_tests {
         has_dirty.store(true, Ordering::Release);
 
         let drained = take_card_dirty(&dirty, &has_dirty, &sent, &has_sent, &active_sent, 0, 5);
-        assert_eq!(drained, vec![(0, 64), (128, 256)]);
+        assert_eq!(drained.as_slice(), &[(0, 64), (128, 256)]);
         assert!(!has_dirty.load(Ordering::Acquire));
         assert!(has_sent.load(Ordering::Acquire));
         assert_eq!(active_sent.load(Ordering::Acquire), 1);
@@ -6618,7 +6621,7 @@ mod card_dirty_tests {
         dirty.lock().unwrap().push((256, 320));
         has_dirty.store(true, Ordering::Release);
         let drained2 = take_card_dirty(&dirty, &has_dirty, &sent, &has_sent, &active_sent, 4, 6);
-        assert_eq!(drained2, vec![(256, 320)]);
+        assert_eq!(drained2.as_slice(), &[(256, 320)]);
         assert!(has_sent.load(Ordering::Acquire));
         assert_eq!(active_sent.load(Ordering::Acquire), 1);
 
@@ -6646,7 +6649,7 @@ mod card_dirty_tests {
     fn concurrent_marks_against_sweeps_lose_no_dirty_range() {
         struct TestCard {
             id: usize,
-            dirty: Mutex<Vec<(usize, usize)>>,
+            dirty: Mutex<CardDirtyRanges>,
             has_dirty: AtomicBool,
             sent: Mutex<Vec<(usize, usize, u64)>>,
             has_sent: AtomicBool,
@@ -6661,7 +6664,7 @@ mod card_dirty_tests {
             .map(|id| {
                 Arc::new(TestCard {
                     id,
-                    dirty: Mutex::new(Vec::new()),
+                    dirty: Mutex::new(CardDirtyRanges::new()),
                     has_dirty: AtomicBool::new(false),
                     sent: Mutex::new(Vec::new()),
                     has_sent: AtomicBool::new(false),
@@ -6755,7 +6758,7 @@ mod card_dirty_tests {
         use std::time::Instant;
 
         struct BenchCard {
-            dirty: Mutex<Vec<(usize, usize)>>,
+            dirty: Mutex<CardDirtyRanges>,
             has_dirty: AtomicBool,
             sent: Mutex<Vec<(usize, usize, u64)>>,
             has_sent: AtomicBool,
@@ -6770,7 +6773,7 @@ mod card_dirty_tests {
         let cards: Vec<Arc<BenchCard>> = (0..CARDS)
             .map(|_| {
                 Arc::new(BenchCard {
-                    dirty: Mutex::new(Vec::new()),
+                    dirty: Mutex::new(CardDirtyRanges::new()),
                     has_dirty: AtomicBool::new(false),
                     sent: Mutex::new(Vec::new()),
                     has_sent: AtomicBool::new(false),
@@ -7534,15 +7537,16 @@ mod wide_chunk_tests {
 
 #[cfg(test)]
 mod card_dirty_join_tests {
-    use super::join_ranges_in_place;
+    use super::{join_ranges_in_place, CardDirtyRanges};
 
     #[test]
     fn card_dirty_ranges_join_in_place_without_losing_gaps() {
-        let mut ranges = vec![(40, 48), (8, 16), (12, 20), (20, 24), (64, 64), (32, 36)];
+        let mut ranges = CardDirtyRanges::new();
+        ranges.extend([(40, 48), (8, 16), (12, 20), (20, 24), (64, 64), (32, 36)]);
         let capacity = ranges.capacity();
         join_ranges_in_place(&mut ranges);
-        assert_eq!(ranges, vec![(8, 24), (32, 36), (40, 48)]);
-        assert!(ranges.capacity() >= capacity);
+        assert_eq!(ranges.as_slice(), &[(8, 24), (32, 36), (40, 48)]);
+        assert!(capacity >= 4 && ranges.capacity() >= capacity);
     }
 
 
@@ -7555,10 +7559,11 @@ mod card_dirty_join_tests {
         for &a in &intervals {
             for &b in &intervals {
                 for &c in &intervals {
-                    let mut input = vec![a, b, c];
+                    let mut input = CardDirtyRanges::new();
+                    input.extend([a, b, c]);
                     let expected = joined(input.iter().copied().filter(|r| r.0 < r.1).collect());
                     join_ranges_in_place(&mut input);
-                    assert_eq!(input, expected, "input intervals: {a:?}, {b:?}, {c:?}");
+                    assert_eq!(input.as_slice(), expected.as_slice(), "input intervals: {a:?}, {b:?}, {c:?}");
                 }
             }
         }
