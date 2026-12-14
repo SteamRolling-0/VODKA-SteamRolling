@@ -2596,8 +2596,24 @@ impl Shadow {
     }
 
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
-        let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
-        let chunks = (pages as usize).div_ceil(cold_skip::CHUNK_PAGES);
+        Shadow::new_with_tracking(buffer, data, gpu, start, len, true)
+    }
+
+    fn new_with_tracking(
+        buffer: ID3D12Resource,
+        data: *mut u8,
+        gpu: u64,
+        start: u64,
+        len: u64,
+        track_pages: bool,
+    ) -> Shadow {
+        let (copied, verified) = if track_pages && len > 0 {
+            let pages = ((start + len).div_ceil(PAGE as u64) - start / PAGE as u64) as usize;
+            let chunks = pages.div_ceil(cold_skip::CHUNK_PAGES);
+            (vec![0; pages], vec![0; chunks])
+        } else {
+            (Vec::new(), Vec::new())
+        };
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
@@ -2607,8 +2623,8 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(vec![0; pages as usize]),
-            verified: Mutex::new(vec![0; chunks]),
+            copied: Mutex::new(copied),
+            verified: Mutex::new(verified),
             clean_spans: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
@@ -2708,7 +2724,7 @@ impl Shadow {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        let mut shadow = Shadow::new_with_tracking(buffer, std::ptr::null_mut(), gpu, start, len, false);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
@@ -2898,7 +2914,7 @@ impl Shadow {
         // maps, written in place at closes ([`objdirect`]); else, or where it
         // cannot be made, as before.
         let direct = if crate::bufobj::direct_wanted() {
-            host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
+            host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true).filter(|(_, map)| !map.is_null())
         } else {
             None
         };
