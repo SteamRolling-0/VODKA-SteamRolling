@@ -43,8 +43,22 @@ impl PreparedImage {
 /// * `FORCE_INTEGRITY` cleared, checksum zeroed: the copy is unsigned.
 pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     let info = ImageInfo::parse(original)?;
-    let mut bytes = original.to_vec();
+    let original_hash = blake3::hash(original);
+    prepare_parsed(original.to_vec(), info, original_hash)
+}
 
+/// Prepares an owned image in place, avoiding a second full-size allocation.
+pub fn prepare_owned(original: Vec<u8>) -> Result<PreparedImage, PrepareError> {
+    let info = ImageInfo::parse(&original)?;
+    let original_hash = blake3::hash(&original);
+    prepare_parsed(original, info, original_hash)
+}
+
+fn prepare_parsed(
+    mut bytes: Vec<u8>,
+    info: ImageInfo,
+    original_hash: blake3::Hash,
+) -> Result<PreparedImage, PrepareError> {
     let fh = layout::file_header_offset(&bytes).ok_or(PrepareError::Patch("no file header"))?;
     let opt =
         layout::optional_header_offset(&bytes).ok_or(PrepareError::Patch("no optional header"))?;
@@ -111,7 +125,7 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     Ok(PreparedImage {
         info,
         bytes,
-        original_hash: blake3::hash(original),
+        original_hash,
     })
 }
 
@@ -229,6 +243,29 @@ mod tests {
             put(&mut b, DATA + 8 + 2 * i, &entry.to_le_bytes());
         }
         b
+    }
+
+    #[test]
+    fn prepare_owned_reuses_input_allocation_and_matches_borrowed_output() {
+        let original = image(0x1000, 0x1000, &[0xa010, 0xa018, 0x3018, 0]);
+        let borrowed = prepare(&original).expect("borrowed preparation accepts the fixture");
+
+        let owned_input = original.clone();
+        let input_ptr = owned_input.as_ptr();
+        let input_capacity = owned_input.capacity();
+        let owned = prepare_owned(owned_input).expect("owned preparation accepts the fixture");
+
+        assert_eq!(owned.bytes.as_ptr(), input_ptr, "owned preparation reuses the input allocation");
+        assert_eq!(owned.bytes.capacity(), input_capacity, "owned preparation does not grow the input");
+        assert_eq!(owned.bytes, borrowed.bytes, "owned and borrowed outputs are byte-identical");
+        assert_eq!(owned.original_hash, blake3::hash(&original), "hash identifies the original image");
+        assert_eq!(owned.original_hash, borrowed.original_hash);
+        assert_eq!(u16_at(&owned.bytes, DATA + 10), 0, "TLS callback relocation is neutralised");
+        assert_eq!(u16_at(&owned.bytes, DATA + 8), 0xa010, "unrelated relocation is preserved");
+        assert_eq!(u16_at(&owned.bytes, DATA + 12), 0x3018, "unrelated relocation is preserved");
+        assert_eq!(owned.info.machine, borrowed.info.machine);
+        assert_eq!(owned.info.size_of_image, borrowed.info.size_of_image);
+        assert_eq!(owned.info.sections.len(), borrowed.info.sections.len());
     }
 
     #[test]
