@@ -82,7 +82,7 @@ pub fn store_failures() -> u64 {
 /// Probes the host D3D12 device so view-heap limits and host wave width
 /// match `larp run` before offline cache warming (`prepare-shaders`).
 pub fn prepare_host_for_cache() -> Result<(), &'static str> {
-    crate::host::offline_host().ok_or("no compatible D3D12 hardware adapter")?;
+    crate::host::offline_host()?;
     crate::descriptor::host::probe_view_limit();
     Ok(())
 }
@@ -102,7 +102,7 @@ pub fn pipeline_host() -> Result<larp_shader::emit::host::Host, String> {
         let _ = OFFLINE_WARP.set(());
         return Ok(host);
     }
-    let host = crate::host::offline_host().ok_or("no compatible D3D12 hardware adapter")?;
+    let host = crate::host::offline_host().map_err(str::to_owned)?;
     crate::descriptor::host::probe_view_limit();
     // SAFETY: the offline creator synchronously submits the supplied
     // descriptor to its own device, just like the runtime creator.
@@ -482,6 +482,24 @@ fn read_shader(path: &Path) -> Option<HostShader> {
 /// kept apart: every other translation is the same in both builds, which
 /// share them. `rules`: the digest of the rules by hash that apply to the
 /// container's program (`larp_shader::emit::rules_for`).
+/// Read an already-persisted translation without triggering a new compile.
+/// DXIL may be shed only when this exact cache entry can restore the same bytes.
+pub(crate) fn cached_dxil(container: &[u8], quad: bool) -> Option<Vec<u8>> {
+    let id = if quad { "shader-quad-mask.dxil" } else { "shader.dxil" };
+    let strips = postfx_strips(container);
+    let rules = postfx_key(larp_shader::emit::rules_for(container), strips);
+    let input = [
+        &build()[..],
+        &[u8::from(larp_shader::emit::host_uses_wave32())],
+        &[u8::from(larp_shader::emit::differs_by_diagnostics(container))],
+        &rules[..],
+        container,
+    ].concat();
+    let key = CacheKey::for_version(id, 5, &input);
+    let path = CACHE.disk.get()?.path_for(&key);
+    read_shader(&path).map(|shader| shader.dxil)
+}
+
 fn cached(
     id: &'static str,
     build: &[u8; 32],
