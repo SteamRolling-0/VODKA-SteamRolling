@@ -160,11 +160,24 @@ static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 static WAITING: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
 
-/// Diagnostics: whether the slot at `slot` (its record's address) waits
-/// here for its push.
+/// Whether a title slot is currently waiting for its safe return to the pool.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn waits(slot: u64) -> bool {
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
+}
+
+/// Release builds use the queue itself rather than keeping a diagnostics-only index.
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn waits(slot: u64) -> bool {
+    if !HAS_WAITING.load(Acquire) {
+        return false;
+    }
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).entries.iter().any(|entry| entry.slot == slot)
+}
+
+/// Whether any freed slots are still withheld from the title's pool.
+pub(crate) fn active() -> bool {
+    HAS_WAITING.load(Acquire)
 }
 
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
