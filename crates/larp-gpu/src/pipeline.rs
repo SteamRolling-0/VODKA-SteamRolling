@@ -792,15 +792,17 @@ pub(crate) fn is_builder(this: This) -> bool {
 /// Classifies a console program's store capabilities in a single GFX10 decode pass (#1700):
 /// `(stores, stores_by_address, stores_images)`. Unknown/undecodable programs or indirect
 /// jumps fail closed (`true`). Scratch stores never count as buffer or address stores.
-fn store_flags(program: &larp_shader::NativeProgram) -> (bool, bool, bool) {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return (true, true, true);
-    };
+/// Classifies decoded instruction names. Unknown names remain conservative;
+/// descriptor-backed SMEM stores do not widen raw-address copyback.
+fn store_flags_for<'a>(
+    instructions: impl IntoIterator<
+        Item = (larp_shader::gfx10::Encoding, Option<&'a str>),
+    >,
+) -> (bool, bool, bool) {
+    use larp_shader::gfx10::Encoding;
     let (mut stores, mut by_address, mut images) = (false, false, false);
-    for i in &code {
-        let name = i.name();
-        match i.encoding {
+    for (encoding, name) in instructions {
+        match encoding {
             Encoding::Mubuf | Encoding::Mtbuf => {
                 if name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
                     stores = true;
@@ -849,6 +851,88 @@ fn store_flags(program: &larp_shader::NativeProgram) -> (bool, bool, bool) {
         }
     }
     (stores, by_address, images)
+}
+
+fn store_flags(program: &larp_shader::NativeProgram) -> (bool, bool, bool) {
+    use larp_shader::gfx10::decode;
+    let Ok(code) = decode(&program.code) else {
+        return (true, true, true);
+    };
+    store_flags_for(code.iter().map(|i| (i.encoding, i.name())))
+}
+
+#[cfg(test)]
+mod store_flags_tests {
+    use super::store_flags_for;
+    use larp_shader::gfx10::Encoding;
+
+    fn one(encoding: Encoding, name: Option<&str>) -> (bool, bool, bool) {
+        store_flags_for([(encoding, name)])
+    }
+
+    #[test]
+    fn descriptor_backed_buffer_stores_are_not_raw_address_stores() {
+        for encoding in [Encoding::Mubuf, Encoding::Mtbuf] {
+            assert_eq!(one(encoding, Some("buffer_store_dword")), (true, false, false));
+            assert_eq!(one(encoding, Some("buffer_atomic_add")), (true, false, false));
+        }
+        assert_eq!(one(Encoding::Smem, Some("s_buffer_store_dword")), (true, false, false));
+        assert_eq!(one(Encoding::Smem, Some("s_buffer_atomic_add")), (true, false, false));
+    }
+
+    #[test]
+    fn scalar_and_flat_global_stores_are_raw_address_writes() {
+        assert_eq!(one(Encoding::Smem, Some("s_store_dword")), (true, true, false));
+        assert_eq!(one(Encoding::Smem, Some("s_atomic_add")), (true, true, false));
+        assert_eq!(one(Encoding::Flat, Some("flat_store_dword")), (true, true, false));
+        assert_eq!(one(Encoding::Global, Some("global_atomic_add")), (true, true, false));
+    }
+
+    #[test]
+    fn image_stores_are_classified_separately_from_buffer_copyback() {
+        assert_eq!(one(Encoding::Mimg, Some("image_store")), (false, false, true));
+        assert_eq!(one(Encoding::Mimg, Some("image_atomic_swap")), (false, false, true));
+    }
+
+    #[test]
+    fn scratch_and_read_only_instructions_do_not_declare_writes() {
+        for (encoding, name) in [
+            (Encoding::Mubuf, "buffer_load_dword"),
+            (Encoding::Mubuf, "buffer_store_dword_scratch"),
+            (Encoding::Mtbuf, "buffer_load_format_x"),
+            (Encoding::Smem, "s_load_dword"),
+            (Encoding::Flat, "flat_load_dword"),
+            (Encoding::Flat, "flat_store_dword_scratch"),
+            (Encoding::Global, "global_load_dword"),
+            (Encoding::Mimg, "image_load"),
+            (Encoding::Sop1, "s_mov_b32"),
+        ] {
+            assert_eq!(one(encoding, Some(name)), (false, false, false), "{name}");
+        }
+    }
+
+    #[test]
+    fn unknown_store_encodings_and_indirect_control_flow_fail_closed() {
+        assert_eq!(one(Encoding::Mubuf, None), (true, false, false));
+        assert_eq!(one(Encoding::Flat, None), (true, true, false));
+        assert_eq!(one(Encoding::Mimg, None), (false, false, true));
+        assert_eq!(one(Encoding::Smem, None), (true, true, false));
+        assert_eq!(one(Encoding::Sop1, None), (true, true, false));
+        assert_eq!(one(Encoding::Sop1, Some("s_setpc_b64")), (true, true, false));
+        assert_eq!(one(Encoding::Sop1, Some("s_swappc_b64")), (true, true, false));
+    }
+
+    #[test]
+    fn stage_flags_accumulate_across_buffer_raw_and_image_stores() {
+        assert_eq!(
+            store_flags_for([
+                (Encoding::Mubuf, Some("buffer_store_dword")),
+                (Encoding::Flat, Some("flat_store_dword")),
+                (Encoding::Mimg, Some("image_store")),
+            ]),
+            (true, true, true),
+        );
+    }
 }
 
 #[repr(C)]
