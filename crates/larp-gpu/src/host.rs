@@ -9343,8 +9343,9 @@ impl Host {
     /// copies every upload in event order, and takes it back.
     fn object_send(&self, number: u64, coalesce: Option<&mut PreludeSends>) {
         let _zone = larp_tracy::zone!("object_send");
-        let uploads = crate::texevents::take_objects();
+        let mut uploads = crate::texevents::take_objects();
         if uploads.is_empty() {
+            crate::texevents::recycle_objects(uploads);
             return;
         }
         let ahead = coalesce.is_none();
@@ -9437,10 +9438,12 @@ impl Host {
         }
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
-        for u in uploads {
-            retire(u.buffer);
-            retire(u.host);
+        // Move both COM references into retirement before recycling the batch.
+        for upload in uploads.drain(..) {
+            retire(upload.buffer);
+            retire(upload.host);
         }
+        crate::texevents::recycle_objects(uploads);
     }
 
     /// Lists of ours just went to host queue `queue`: the clock's signal

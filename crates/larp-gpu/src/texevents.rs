@@ -4196,12 +4196,73 @@ fn fed_check(resource: crate::object::This) {
 // drain do not need the registry upload queue or its arena lock.
 static OBJECT_UPLOADS: Mutex<Vec<ObjectUpload>> = Mutex::new(Vec::new());
 
+/// Keep the common object-upload queue allocation between drains, but release
+/// storage after exceptional bursts instead of pinning it for the thread life.
+const OBJECT_UPLOADS_SPARE_MAX_BYTES: usize = 256 << 10;
+thread_local! {
+    static OBJECT_UPLOADS_SPARE: std::cell::RefCell<Vec<ObjectUpload>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn recycle_vec_bounded<T>(
+    spare: &std::cell::RefCell<Vec<T>>,
+    mut items: Vec<T>,
+    max_bytes: usize,
+) {
+    // Drop every upload and its nested copy list before retaining only the
+    // outer Vec allocation for the next batch.
+    items.clear();
+    if items.capacity().saturating_mul(std::mem::size_of::<T>()) > max_bytes {
+        return;
+    }
+    let mut spare = spare.borrow_mut();
+    if spare.capacity() < items.capacity() {
+        *spare = items;
+    }
+}
+
 /// The uploads into title texture objects' host copies that wait (`Host::
 /// object_send`, ahead of the submission's lists: their copy takes each
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    std::mem::take(&mut *lock(&OBJECT_UPLOADS))
+    let spare = OBJECT_UPLOADS_SPARE.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    std::mem::replace(&mut *lock(&OBJECT_UPLOADS), spare)
+}
+
+/// Recycle a drained batch after its resources have been handed to retirement.
+pub(crate) fn recycle_objects(uploads: Vec<ObjectUpload>) {
+    OBJECT_UPLOADS_SPARE.with(|slot| {
+        recycle_vec_bounded(slot, uploads, OBJECT_UPLOADS_SPARE_MAX_BYTES);
+    });
+}
+
+#[cfg(test)]
+mod object_upload_scratch_tests {
+    use super::recycle_vec_bounded;
+    use std::cell::RefCell;
+
+    #[test]
+    fn completed_batches_retain_cleared_capacity_without_shrinking() {
+        let spare = RefCell::new(Vec::new());
+        let mut batch = Vec::with_capacity(64);
+        batch.extend(0..32usize);
+        recycle_vec_bounded(&spare, batch, usize::MAX);
+        assert!(spare.borrow().is_empty());
+        assert!(spare.borrow().capacity() >= 64);
+
+        recycle_vec_bounded(&spare, Vec::with_capacity(8), usize::MAX);
+        assert!(spare.borrow().is_empty());
+        assert!(spare.borrow().capacity() >= 64);
+    }
+
+    #[test]
+    fn oversized_batches_are_not_retained() {
+        let spare = RefCell::new(Vec::new());
+        recycle_vec_bounded(&spare, Vec::<u8>::with_capacity(1024), 128);
+        assert!(spare.borrow().is_empty());
+        assert_eq!(spare.borrow().capacity(), 0);
+    }
 }
 
 /// An upload a drain records.
