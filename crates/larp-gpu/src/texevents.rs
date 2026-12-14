@@ -4436,8 +4436,10 @@ pub(crate) fn recycle_drained(mut drained: Drained) {
 
 #[cfg(test)]
 mod drain_scratch_tests {
-    use super::{drain_scratch_bytes, retain_drain_scratch, DrainScratch, DRAIN_SCRATCH_MAX_BYTES};
-    use std::sync::Arc;
+    use super::{
+        drain_scratch_bytes, retain_drain_scratch, DrainScratch, DRAIN_SCRATCH,
+        DRAIN_SCRATCH_MAX_BYTES,
+    };
 
     #[test]
     fn completed_drain_releases_entries_and_retains_bounded_vector_storage() {
@@ -4477,7 +4479,6 @@ mod drain_scratch_tests {
         DRAIN_SCRATCH.with(|slot| {
             assert!(drain_scratch_bytes(&slot.borrow()) <= DRAIN_SCRATCH_MAX_BYTES);
         });
-        let _ = Arc::<u8>::new(0);
     }
 }
 
