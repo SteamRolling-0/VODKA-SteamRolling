@@ -4729,18 +4729,18 @@ pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
 
 /// A set for the common small upload batches. It keeps up to N keys inline
 /// and switches to the existing fast-hashed set only when the batch grows.
-struct InlineSet<T, const N: usize> {
-    inline: smallvec::SmallVec<[T; N]>,
+struct InlineSet<T> {
+    inline: smallvec::SmallVec<[T; 8]>,
     overflow: Option<FastSet<T>>,
 }
 
-impl<T, const N: usize> Default for InlineSet<T, N> {
+impl<T> Default for InlineSet<T> {
     fn default() -> Self {
         Self { inline: smallvec::SmallVec::new(), overflow: None }
     }
 }
 
-impl<T: Copy + Eq + std::hash::Hash, const N: usize> InlineSet<T, N> {
+impl<T: Copy + Eq + std::hash::Hash> InlineSet<T> {
     fn insert(&mut self, value: T) -> bool {
         if let Some(set) = self.overflow.as_mut() {
             return set.insert(value);
@@ -4748,7 +4748,7 @@ impl<T: Copy + Eq + std::hash::Hash, const N: usize> InlineSet<T, N> {
         if self.inline.contains(&value) {
             return false;
         }
-        if self.inline.len() < N {
+        if self.inline.len() < 8 {
             self.inline.push(value);
             return true;
         }
@@ -4767,16 +4767,17 @@ mod inline_set_tests {
 
     #[test]
     fn small_batches_stay_inline_and_large_batches_preserve_set_semantics() {
-        let mut seen = InlineSet::<usize, 2>::default();
-        assert!(seen.insert(10));
-        assert!(seen.insert(20));
-        assert!(!seen.insert(10));
-        assert!(seen.overflow.is_none());
+        let mut seen = InlineSet::<usize>::default();
+        for value in [10, 20, 30, 40, 50, 60, 70, 80] {
+            assert!(seen.insert(value));
+        }
+        assert!(seen.overflow.is_none(), "eight entries remain inline");
+        assert!(!seen.insert(10), "duplicates are rejected while inline");
 
-        assert!(seen.insert(30));
+        assert!(seen.insert(90), "the ninth entry promotes to the hashed set");
         assert!(seen.overflow.is_some());
-        assert!(!seen.insert(20));
-        assert!(seen.insert(40));
+        assert!(!seen.insert(20), "existing values stay deduplicated after promotion");
+        assert!(seen.insert(100));
     }
 }
 
@@ -8875,7 +8876,7 @@ impl Host {
         }
         // Each texture moves once to the copy state and once out of it.
         // A texture with no host copy has no work to record.
-        let mut seen = InlineSet::<usize, 8>::default();
+        let mut seen = InlineSet::<usize>::default();
         let mut textures =
             smallvec::SmallVec::<[(&crate::texevents::Hosted, &ID3D12Resource); 8]>::new();
         for hosted in drained.uploads.iter().map(|upload| &*upload.hosted) {
@@ -8959,6 +8960,9 @@ impl Host {
             }
             keep_small(number, (lease, list), Vec::new());
         }
+        // End the borrowed texture list before moving the upload vector into
+        // the retirement path below.
+        drop(textures);
         // Until this submission has finished (it is counted started).
         // Each arena buffer once: uploads share them (larpcity/larp#5399).
         retire_unique_upload_buffers(
@@ -9334,7 +9338,7 @@ impl Host {
         let ahead = coalesce.is_none();
         self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize))));
         // Each texture is taken once to the copy layout and once out of it.
-        let mut seen = InlineSet::<usize, 8>::default();
+        let mut seen = InlineSet::<usize>::default();
         let mut to_copy = Vec::new();
         let mut back = Vec::new();
         for u in &uploads {
