@@ -495,24 +495,47 @@ mod scalar_buffer_load_tests {
         }
     }
 
+    /// Counts calls to one named DXIL intrinsic rather than all calls in
+    /// the function. Descriptor decoding can itself add raw-buffer calls, so
+    /// counting every CALL record makes the vectorization assertion depend
+    /// on unrelated descriptor-lowering details.
+    fn dxil_named_call_count(dxil: &[u8], name: &str) -> usize {
+        let mut function_id = None;
+        dxil_records(dxil, |block, code, ops| {
+            if block == 14 && code == 1 && ops.len() > 1 {
+                let symbol: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                if symbol == name {
+                    function_id = Some(ops[0]);
+                }
+            }
+        });
+        let function_id = function_id.unwrap_or_else(|| panic!("DXIL function {name:?} not found"));
+        let mut calls = 0;
+        dxil_records(dxil, |block, code, ops| {
+            // LLVM 3.7 CALL records store [attributes, calling convention,
+            // function type, callee value, arguments...].
+            if block == 12 && code == 34 && ops.get(3) == Some(&function_id) {
+                calls += 1;
+            }
+        });
+        calls
+    }
+
     fn raw_buffer_load_count(op: u8, count: u8, kind: ResourceType, heap: bool) -> usize {
         let native = scalar_load_program(op, count, kind, heap);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR build");
         let dxil = emit_program(&native, &p);
         let names = dxil_names(&dxil);
-        assert!(names.iter().any(|name| name.contains("rawBufferLoad")), "{names:?}");
-        assert!(names.iter().any(|name| name.contains("rawBufferStore")), "{names:?}");
-        let mut calls = 0;
-        // LLVM FUNCTION block CALL records (code 34) count each emitted call
-        // instruction, whereas VALUE_SYMTAB names are unique per intrinsic.
-        dxil_records(&dxil, |block, code, _| {
-            if block == 12 && code == 34 {
-                calls += 1;
-            }
-        });
-        // The synthetic shader has exactly one raw UAV store; all other calls
-        // are the scalar reads (including any fixed descriptor-table loads).
-        calls - 1
+        let load = names
+            .iter()
+            .find(|name| name.contains("rawBufferLoad"))
+            .expect("rawBufferLoad intrinsic");
+        let store = names
+            .iter()
+            .find(|name| name.contains("rawBufferStore"))
+            .expect("rawBufferStore intrinsic");
+        assert_eq!(dxil_named_call_count(&dxil, store), 1, "{names:?}");
+        dxil_named_call_count(&dxil, load)
     }
 
     #[test]
