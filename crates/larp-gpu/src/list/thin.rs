@@ -1931,12 +1931,24 @@ fn translate(
     abandoned: &AtomicBool,
     profile_commands: bool,
 ) -> (u64, bool, Option<SlowCommand>) {
+    if profile_commands {
+        translate_inner::<true>(list, stream, abandoned)
+    } else {
+        translate_inner::<false>(list, stream, abandoned)
+    }
+}
+
+fn translate_inner<const PROFILE_COMMANDS: bool>(
+    list: This,
+    stream: &[u64],
+    abandoned: &AtomicBool,
+) -> (u64, bool, Option<SlowCommand>) {
     let (mut calls, mut closed) = (0, false);
     let mut skip = abandoned.load(Acquire);
     let mut slowest_command = None;
     for (op, w) in commands(stream) {
         calls += 1;
-        let started = profile_commands.then(std::time::Instant::now);
+        let started = PROFILE_COMMANDS.then(std::time::Instant::now);
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
         }
@@ -1949,7 +1961,7 @@ fn translate(
             if back.host.is_some() && !skip {
                 back.state.lock().unwrap_or_else(|e| e.into_inner()).upload_block(place, size);
             }
-            note_command_time(started, op, calls, &mut slowest_command);
+            if PROFILE_COMMANDS { note_command_time(started, op, calls, &mut slowest_command); }
             continue;
         }
         if skip && op != CLOSE && op != RESET {
