@@ -7614,19 +7614,23 @@ fn late_line(frames: f64) {
 fn push_declared_range<T>(
     out: &mut Vec<(T, Vec<(usize, usize)>)>,
     by_key: &mut FastMap<usize, usize>,
+    seen: &mut FastSet<(usize, usize, usize)>,
     key: usize,
     make: impl FnOnce() -> T,
     range: (usize, usize),
 ) {
-    if let Some(&idx) = by_key.get(&key) {
-        let ranges = &mut out[idx].1;
-        if !ranges.contains(&range) {
-            ranges.push(range);
-        }
+    let idx = if let Some(&idx) = by_key.get(&key) {
+        idx
     } else {
         let idx = out.len();
         by_key.insert(key, idx);
-        out.push((make(), vec![range]));
+        out.push((make(), Vec::new()));
+        idx
+    };
+    // Preserve first-seen ordering while avoiding a linear scan of every
+    // previously declared range for this shadow.
+    if seen.insert((key, range.0, range.1)) {
+        out[idx].1.push(range);
     }
 }
 
@@ -7635,10 +7639,12 @@ fn push_declared_range<T>(
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
     let mut by_shadow: FastMap<usize, usize> = FastMap::default();
+    let mut seen: FastSet<(usize, usize, usize)> = FastSet::default();
     let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
         push_declared_range(
             &mut back,
             &mut by_shadow,
+            &mut seen,
             std::sync::Arc::as_ptr(shadow) as usize,
             || shadow.clone(),
             (address, address + len),
@@ -12545,6 +12551,28 @@ impl Drop for HostList {
     }
 }
 
+/// Combines overlapping or adjacent half-open GPU-write ranges without
+/// widening across a gap. Overflow is rejected so callers retain separate steps.
+fn merge_gpu_write_range(
+    previous: (usize, usize),
+    next: (usize, usize),
+) -> Option<(usize, usize)> {
+    let (previous_start, previous_len) = previous;
+    let (next_start, next_len) = next;
+    // Preserve the existing exact-only deduplication for empty declarations.
+    if previous_len == 0 || next_len == 0 {
+        return (previous == next).then_some(previous);
+    }
+    let previous_end = previous_start.checked_add(previous_len)?;
+    let next_end = next_start.checked_add(next_len)?;
+    if previous_end < next_start || next_end < previous_start {
+        return None;
+    }
+    let start = previous_start.min(next_start);
+    let end = previous_end.max(next_end);
+    Some((start, end - start))
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -13657,14 +13685,17 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
 
-        // Consecutive declarations of the same range need only one step.
-        // Do not deduplicate across another operation: submission order matters.
+        // Consecutive declarations for the same copy can share one snapshot
+        // declaration when their ranges touch. Do not cross another step:
+        // refresh/copy ordering relative to shader writes must remain intact.
         if let Some(Step::GpuWrite(previous, previous_address, previous_len)) =
-            deferred.copies.last()
+            deferred.copies.last_mut()
             && std::sync::Arc::ptr_eq(previous, shadow)
-            && *previous_address == address
-            && *previous_len == len
+            && let Some((start, merged_len)) =
+                merge_gpu_write_range((*previous_address, *previous_len), (address, len))
         {
+            *previous_address = start;
+            *previous_len = merged_len;
             return;
         }
 
@@ -18674,9 +18705,10 @@ mod lazy_touch_and_submit_tests {
         ];
         let mut fast: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         let mut by_key: FastMap<usize, usize> = FastMap::default();
+        let mut seen: FastSet<(usize, usize, usize)> = FastSet::default();
         let mut linear: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         for &(key, range) in &fixed {
-            push_declared_range(&mut fast, &mut by_key, key, || key, range);
+            push_declared_range(&mut fast, &mut by_key, &mut seen, key, || key, range);
             linear_push_declared(&mut linear, key, range);
         }
         assert_eq!(fast, linear);
@@ -18690,13 +18722,14 @@ mod lazy_touch_and_submit_tests {
         };
         let mut fast_fuzz: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         let mut by_key_fuzz: FastMap<usize, usize> = FastMap::default();
+        let mut seen_fuzz: FastSet<(usize, usize, usize)> = FastSet::default();
         let mut linear_fuzz: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         for _ in 0..300 {
             let key = 0x1000 + (next() % 17) * 8;
             let addr = (next() % 12) * 64;
             let len = ((next() % 4) + 1) * 64;
             let range = (addr, addr + len);
-            push_declared_range(&mut fast_fuzz, &mut by_key_fuzz, key, || key, range);
+            push_declared_range(&mut fast_fuzz, &mut by_key_fuzz, &mut seen_fuzz, key, || key, range);
             linear_push_declared(&mut linear_fuzz, key, range);
         }
         assert_eq!(fast_fuzz, linear_fuzz);
@@ -19027,5 +19060,38 @@ mod removal_report_tests {
         assert!(text.contains("; command 3 (op 42 DispatchMesh): first"), "{text}");
         assert!(text.contains("; command 5 (op 42 DispatchMesh): second"), "{text}");
         assert!(!text.contains("command 7"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod gpu_write_range_tests {
+    use super::merge_gpu_write_range;
+
+    #[test]
+    fn merges_identical_overlapping_and_adjacent_ranges() {
+        assert_eq!(merge_gpu_write_range((10, 8), (10, 8)), Some((10, 8)));
+        assert_eq!(merge_gpu_write_range((10, 8), (14, 8)), Some((10, 12)));
+        assert_eq!(merge_gpu_write_range((14, 8), (10, 8)), Some((10, 12)));
+        assert_eq!(merge_gpu_write_range((10, 8), (18, 4)), Some((10, 12)));
+        assert_eq!(merge_gpu_write_range((18, 4), (10, 8)), Some((10, 12)));
+    }
+
+    #[test]
+    fn keeps_disjoint_ranges_separate() {
+        assert_eq!(merge_gpu_write_range((10, 4), (15, 4)), None);
+        assert_eq!(merge_gpu_write_range((15, 4), (10, 4)), None);
+    }
+
+    #[test]
+    fn rejects_empty_ranges_except_exact_duplicates() {
+        assert_eq!(merge_gpu_write_range((10, 0), (10, 0)), Some((10, 0)));
+        assert_eq!(merge_gpu_write_range((10, 0), (10, 4)), None);
+        assert_eq!(merge_gpu_write_range((10, 4), (14, 0)), None);
+    }
+
+    #[test]
+    fn rejects_overflowing_ranges() {
+        assert_eq!(merge_gpu_write_range((usize::MAX - 2, 4), (0, 1)), None);
+        assert_eq!(merge_gpu_write_range((0, 1), (usize::MAX - 2, 4)), None);
     }
 }
