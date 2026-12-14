@@ -365,3 +365,170 @@ fn array_lod_reads_only_spatial_vgprs() {
         }
     }
 }
+
+
+// Exercise the SMEM scalar-buffer-load lowering on synthetic table and heap
+// descriptors. Every dword is consumed by a UAV store so the loads survive
+// DXIL emission and can be counted in the final container.
+mod scalar_buffer_load_tests {
+    use super::super::int_image_load_tests::{dxil_names, dxil_records, emit_program, s_mov_b32, vop1, vop2};
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::ir;
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    const fn s_load_dwordx4_at(dst: u8, base: u8, soffset: u8) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            (soffset as u32) << 25,
+        ]
+    }
+
+    const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25,
+        ]
+    }
+
+    const fn s_buffer_load(op: u8, dst: u8, base: u8) -> [u32; 2] {
+        [
+            0x3D << 26 | (op as u32) << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            0,
+        ]
+    }
+
+    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    fn scalar_load_program(op: u8, count: u8, kind: ResourceType, heap: bool) -> NativeProgram {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        if heap {
+            words.push(s_mov_b32(7, 0x80));
+        } else {
+            words.push(s_mov_b32(6, 160));
+        }
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        if heap {
+            words.extend_from_slice(&s_load_dwordx4_at(12, 6, 1));
+        } else {
+            words.extend_from_slice(&s_load_dwordx4_at(12, 4, 6));
+        }
+        words.extend_from_slice(&s_buffer_load(op, 16, 12));
+        // Consume every loaded SGPR but emit only one UAV store, so the
+        // DXIL call count differs only by the number of raw-buffer loads.
+        words.push(vop1(0x001, 0, 16));
+        for k in 1..count {
+            words.push(vop1(0x001, 1, 16 + u16::from(k)));
+            words.push(vop2(0x25, 0, 1, 256));
+        }
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+
+        let mut layout = vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ];
+        if heap {
+            layout.push(RootParam {
+                root: RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 6,
+                slot: 2,
+            });
+        }
+        let mut used = vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }];
+        if !heap {
+            used.push(UsedResource {
+                kind,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            });
+        }
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout,
+            used,
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: if heap { 8 } else { 5 } << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    fn raw_buffer_load_count(op: u8, count: u8, kind: ResourceType, heap: bool) -> usize {
+        let native = scalar_load_program(op, count, kind, heap);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR build");
+        let dxil = emit_program(&native, &p);
+        let names = dxil_names(&dxil);
+        assert!(names.iter().any(|name| name.contains("rawBufferLoad")), "{names:?}");
+        assert!(names.iter().any(|name| name.contains("rawBufferStore")), "{names:?}");
+        let mut calls = 0;
+        // LLVM FUNCTION block CALL records (code 34) count each emitted call
+        // instruction, whereas VALUE_SYMTAB names are unique per intrinsic.
+        dxil_records(&dxil, |block, code, _| {
+            if block == 12 && code == 34 {
+                calls += 1;
+            }
+        });
+        // The synthetic shader has exactly one raw UAV store; all other calls
+        // are the scalar reads (including any fixed descriptor-table loads).
+        calls - 1
+    }
+
+    #[test]
+    fn consecutive_scalar_buffer_loads_are_vectorized_in_all_three_paths() {
+        for kind in [ResourceType::Srv, ResourceType::Cbv] {
+            let x1 = raw_buffer_load_count(0x08, 1, kind, false);
+            assert_eq!(raw_buffer_load_count(0x09, 2, kind, false), x1, "x2 {kind:?}");
+            assert_eq!(raw_buffer_load_count(0x0A, 4, kind, false), x1, "x4 {kind:?}");
+            assert_eq!(raw_buffer_load_count(0x0B, 8, kind, false), x1 + 1, "x8 {kind:?}");
+            assert_eq!(raw_buffer_load_count(0x0C, 16, kind, false), x1 + 3, "x16 {kind:?}");
+        }
+
+        let x1 = raw_buffer_load_count(0x08, 1, ResourceType::Srv, true);
+        assert_eq!(raw_buffer_load_count(0x09, 2, ResourceType::Srv, true), x1, "heap x2");
+        assert_eq!(raw_buffer_load_count(0x0A, 4, ResourceType::Srv, true), x1, "heap x4");
+        assert_eq!(raw_buffer_load_count(0x0B, 8, ResourceType::Srv, true), x1 + 1, "heap x8");
+        assert_eq!(raw_buffer_load_count(0x0C, 16, ResourceType::Srv, true), x1 + 3, "heap x16");
+    }
+}
