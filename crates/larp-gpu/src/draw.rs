@@ -4464,9 +4464,16 @@ impl State {
                 for u in &t.host.user_data {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
-                        values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
-                            self.memo.find_ref(a, 1, Asker::ViewBias).map(|s| (s.offset(a) & 15) as u32)
-                        });
+                        let Ok(bias) = view_bias(roots, &self.upload_blocks, u.slot, |a| {
+                            Ok(self.memo.find_ref(a, 1, Asker::ViewBias)?.map(|s| (s.offset(a) & 15) as u32))
+                        }) else {
+                            if let Some(v) = heap_values {
+                                self.scratch.values = v;
+                            }
+                            self.scratch.made = made;
+                            return false;
+                        };
+                        values[u.index as usize] = bias;
                         continue;
                     }
                     if let RootType::Other(kind) = u.root {
@@ -4564,7 +4571,9 @@ impl State {
                         #[cfg(feature = "diagnostics")]
                         crate::nullviews::clear();
                         // The shader adds the bytes a raw view begins early by.
-                        let gpu = self.root_srv(list, address, size, plan.biased(slot));
+                        let Ok(gpu) = self.root_srv(list, address, size, plan.biased(slot)) else {
+                            return false;
+                        };
                         if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
                             return false;
                         }
@@ -4579,8 +4588,13 @@ impl State {
                         .flatten()
                         .map(|(_, gpu)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
-                        continue;
+                    let gpu = match block {
+                        Some(gpu) => gpu,
+                        None => match root_view(list, &mut self.memo, address, size) {
+                            Ok(Some(gpu)) => gpu,
+                            Ok(None) => continue,
+                            Err(_) => return false,
+                        },
                     };
                     // SAFETY: an open list; the address is in live memory.
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
@@ -4669,14 +4683,17 @@ impl State {
     fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let memo = &mut self.memo;
-        let mut find = |a: u64| {
-            let s = memo.find_ref(a, 1, Asker::RootSrv)?.clone();
+        let mut find = |a: u64| -> Lookup<std::sync::Arc<crate::shadow::Shadow>> {
+            let Some(s) = memo.find_ref(a, 1, Asker::RootSrv)? else {
+                return Ok(None);
+            };
+            let s = s.clone();
             let flags = s.host_shape().1;
             if flags.0 & UNORDERED == 0 {
                 once!("root UAV: of a buffer whose host copy shaders cannot write");
-                return None;
+                return Ok(None);
             }
-            Some(s)
+            Ok(Some(s))
         };
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a);
@@ -4699,7 +4716,13 @@ impl State {
         let (index, shadow) = match self.root_uav_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
-                let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
+                let shadow = match address {
+                    Some(a) => match find(a) {
+                        Ok(shadow) => shadow.map(|s| (a, s)),
+                        Err(_) => return false,
+                    },
+                    None => None,
+                };
                 let Some(index) = host.dynamic(1) else {
                     return false;
                 };
@@ -7662,7 +7685,14 @@ impl State {
             // A constant view: where its constants lie, for the shader's
             // raw loads (`larp_shader::emit::SLOT_TABLES`).
             Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, &mut self.fed_held, address, size) {
-                Some(Constants::InHeap(units)) => {
+                Err(UploadUnavailable) => {
+                    if read {
+                        return None;
+                    }
+                    count(null_kind);
+                    Some(Entry { word: host.title_null(), owed: true, lasts: Lasts::List, own: Own::None })
+                }
+                Ok(Some(Constants::InHeap(units))) => {
                     count(constant_kind);
                     // Diagnostics: the bytes kept for the compare once the
                     // list has run (`crate::constcheck`); and an entry the
@@ -7675,7 +7705,7 @@ impl State {
                     }
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
-                Some(Constants::At(buffer, offset)) => {
+                Ok(Some(Constants::At(buffer, offset))) => {
                     let index = self.single(heap_key, host)?;
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
@@ -7684,7 +7714,7 @@ impl State {
                     count(constant_made_kind);
                     constants(index)
                 }
-                None => {
+                Ok(None) => {
                     count(null_kind);
                     Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
                 }
