@@ -18758,7 +18758,7 @@ mod removal_report_tests {
 
 #[cfg(test)]
 mod gpu_write_range_tests {
-    use super::merge_gpu_write_range;
+    use super::HostList::merge_gpu_write_range;
 
     #[test]
     fn merges_identical_overlapping_and_adjacent_ranges() {
