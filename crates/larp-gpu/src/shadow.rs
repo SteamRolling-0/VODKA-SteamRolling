@@ -5167,17 +5167,36 @@ pub(crate) fn find_with_span(address: u64, len: u64) -> Option<(Arc<Shadow>, u64
             kept.retain(|k| k.opened == opened);
         }
     });
-    lookup(address, len, end).map(|s| (s, address, address.saturating_add(1), end))
+    lookup(address, len, end).ok().flatten().map(|s| (s, address, address.saturating_add(1), end))
 }
 
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an
-/// ask that uses the copy and lets it go.
+/// ask that uses the copy and lets it go. The legacy best-effort form treats a
+/// transient first-upload refusal as no copy; descriptor creation uses [`try_found`].
 #[track_caller]
 pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
-    let end = address.checked_add(len.max(1))?;
+    try_found(address, len).ok().flatten()
+}
+
+/// A registered buffer couldn't get its card allocation or initial upload.
+/// A later lookup can retry. Callers that would cache a null view or defer a
+/// read past the source's lifetime must distinguish this from no host copy.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UploadUnavailable;
+
+/// [`find`], preserving a transient refusal of the first upload.
+#[track_caller]
+pub(crate) fn try_find(address: u64, len: u64) -> Result<Option<Arc<Shadow>>, UploadUnavailable> {
+    Ok(try_found(address, len)?.map(Found::shared))
+}
+
+/// Like [`found`], preserving a transient refusal of the first upload.
+#[track_caller]
+pub(crate) fn try_found(address: u64, len: u64) -> Result<Option<Found>, UploadUnavailable> {
+    let Some(end) = address.checked_add(len.max(1)) else { return Ok(None) };
     // A piece's address (`crate::pieces`): its buffer's host copy object.
     if crate::pieces::holds(address, len) {
-        return crate::pieces::answer(address).map(Found::Shared);
+        return Ok(crate::pieces::answer(address).map(Found::Shared));
     }
     // An address of the streaming allocator's arena reaching the card with
     // no piece: answered as any title memory, and counted with its asker.
@@ -5190,7 +5209,7 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     if let Some(copy) = kept(address, end, std::rc::Rc::clone) {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
-        return Some(Found::Kept(copy));
+        return Ok(Some(Found::Kept(copy)));
     }
     // Not answered: the answers the table's change has ended go, with
     // their copies, whatever this ask finds.
@@ -5200,7 +5219,7 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
             kept.retain(|k| k.opened == opened);
         }
     });
-    lookup(address, len, end).map(Found::Shared)
+    lookup(address, len, end).map(|copy| copy.map(Found::Shared))
 }
 
 /// The first 64 KiB of the address space: never mapped on Windows (nor
@@ -5601,7 +5620,7 @@ static LOST: AtomicU64 = AtomicU64::new(0);
 /// alive, the bytes of copies in the card's memory, the small copies) its
 /// drop takes back (`impl Drop for Shadow`).
 #[track_caller]
-fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, UploadUnavailable> {
     // Upload memory made for a copy's first upload ([`first_sends`]),
     // carried to the next try. Declared before the table's guards: what is
     // left of it is dropped after they are let go.
@@ -5613,7 +5632,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         let (key, seen, plan) = {
             let map = buffers();
             let Some((key, from, until)) = holding_span(&map, address, end) else {
-                return missed(map, address, end, len);
+                return Ok(missed(map, address, end, len));
             };
             let entry = &map[&key];
             if let Some(shadow) = &entry.shadow {
@@ -5670,15 +5689,19 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         };
         let bytes = seen.end - key.0;
         // Made with no lock held.
-        let copy = match plan {
-            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
-            Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
-            Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
-                Some(fed) => fed,
-                None => Arc::new(mirrored(key.0, bytes, false)?),
-            },
-            Plan::Mirrored => Arc::new(mirrored(key.0, bytes, false)?),
+        // A card-backed buffer must remain retryable if allocation or its first
+        // upload cannot be made. A plain mirror may still be absent normally.
+        let needs_card = matches!(&plan, Plan::Uploaded(_) | Plan::Owned);
+        let candidate = match plan {
+            Plan::Uploaded(object) => Shadow::uploaded_copy(object).map(Arc::new),
+            Plan::Owned => Shadow::owned_copy(key.0, bytes, false).map(Arc::new),
+            Plan::Fed(from, to) => fed_for(key.0, bytes, from, to)
+                .or_else(|| mirrored(key.0, bytes, false).map(Arc::new)),
+            Plan::Mirrored => mirrored(key.0, bytes, false).map(Arc::new),
         };
+        if candidate.is_none() && !needs_card {
+            return Ok(None);
+        }
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
         let mut no_memory = false;
@@ -5691,7 +5714,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             };
             let Some(entry) = entry else {
                 drop(map);
-                lost(copy);
+                if let Some(copy) = candidate {
+                    lost(copy);
+                }
                 continue 'ask;
             };
             // An uploaded copy of a buffer object that left its class is
@@ -5702,15 +5727,21 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 drop(map);
                 lost(copy);
                 note_small(&shadow);
-                return Some(shadow);
+                return Ok(Some(shadow));
             }
+            let copy = candidate.as_ref().ok_or(UploadUnavailable)?;
             // A taken buffer whose title memory holds bytes the CPU wrote
             // (read here: a close may have said so since the plan) and a
             // buffer object: their bytes go up once, ahead of the next
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
-            let sends = if first && !no_memory {
+            if first && no_memory {
+                drop(map);
+                no_upload(copy);
+                return Err(UploadUnavailable);
+            }
+            let sends = if first {
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
@@ -5751,11 +5782,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 crate::host::retire(old);
             }
             if copy.card.is_some() {
-                CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
+                CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(copy));
             }
-            crate::cardmem::placeline::note(&copy);
-            note_small(&copy);
-            return Some(copy);
+            crate::cardmem::placeline::note(copy);
+            note_small(copy);
+            return Ok(Some(Arc::clone(copy)));
         }
     }
 }
