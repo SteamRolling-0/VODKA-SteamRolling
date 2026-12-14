@@ -3218,14 +3218,38 @@ fn collect_slots_showing<T>(
     out
 }
 
+/// Same ordered lookup as `collect_slots_showing`, using inline sets and
+/// output for the common small mip-handle batch and spilling on larger sets.
+fn collect_slots_showing_inline<T>(
+    addresses: &[u64],
+    by_address: &BTreeMap<u64, Vec<(u64, T)>>,
+) -> smallvec::SmallVec<[u64; 8]> {
+    let mut seen_addrs = crate::host::InlineSet::<u64>::default();
+    let mut seen_slots = crate::host::InlineSet::<u64>::default();
+    let mut out = smallvec::SmallVec::<[u64; 8]>::new();
+    for &address in addresses {
+        if !seen_addrs.insert(address) {
+            continue;
+        }
+        if let Some(entries) = by_address.get(&address) {
+            for &(slot, _) in entries {
+                if seen_slots.insert(slot) {
+                    out.push(slot);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// All distinct title slots whose host slot shows a texture at any of
 /// `addresses` (a mip handle's, `crate::mips`), gathered under one registry
 /// lock (larpcity/larp#5399).
-pub(crate) fn slots_showing_batch(addresses: &[u64]) -> Vec<u64> {
+pub(crate) fn slots_showing_batch(addresses: &[u64]) -> smallvec::SmallVec<[u64; 8]> {
     if addresses.is_empty() {
-        return Vec::new();
+        return smallvec::SmallVec::new();
     }
-    with_registry(|r| collect_slots_showing(addresses, &r.by_address))
+    with_registry(|r| collect_slots_showing_inline(addresses, &r.by_address))
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
@@ -5737,7 +5761,7 @@ mod registry_tests {
 mod slots_showing_batch_tests {
     use std::collections::BTreeMap;
 
-    use super::{collect_slots_showing, distinct_handles};
+    use super::{collect_slots_showing, collect_slots_showing_inline, distinct_handles};
 
     #[test]
     fn drain_requests_are_distinct_in_first_seen_order_only_within_one_drain() {
@@ -5774,7 +5798,21 @@ mod slots_showing_batch_tests {
         // (larpcity/larp#5399)
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
+        assert_eq!(
+            collect_slots_showing_inline(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address).as_slice(),
+            slots.as_slice(),
+        );
         assert!(collect_slots_showing(&[], &by_address).is_empty());
+        assert!(collect_slots_showing_inline(&[], &by_address).is_empty());
+
+        // The ninth unique slot promotes the inline set to its hash fallback;
+        // ordering and duplicate suppression stay identical for large fan-outs.
+        by_address.insert(0x4000, (0..20).map(|slot| (slot, ())).collect());
+        let addresses = [0x4000, 0x4000];
+        assert_eq!(
+            collect_slots_showing_inline(&addresses, &by_address).as_slice(),
+            collect_slots_showing(&addresses, &by_address).as_slice(),
+        );
     }
 }
 

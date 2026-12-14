@@ -4729,7 +4729,7 @@ pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
 
 /// A set for the common small upload batches. It keeps up to N keys inline
 /// and switches to the existing fast-hashed set only when the batch grows.
-struct InlineSet<T> {
+pub(crate) struct InlineSet<T> {
     inline: smallvec::SmallVec<[T; 8]>,
     overflow: Option<FastSet<T>>,
 }
@@ -4741,7 +4741,7 @@ impl<T> Default for InlineSet<T> {
 }
 
 impl<T: Copy + Eq + std::hash::Hash> InlineSet<T> {
-    fn insert(&mut self, value: T) -> bool {
+    pub(crate) fn insert(&mut self, value: T) -> bool {
         if let Some(set) = self.overflow.as_mut() {
             return set.insert(value);
         }
@@ -8998,6 +8998,7 @@ impl Host {
         crate::mips::submission();
         let ops = crate::mips::take();
         if ops.is_empty() {
+            crate::mips::recycle(ops);
             return;
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
