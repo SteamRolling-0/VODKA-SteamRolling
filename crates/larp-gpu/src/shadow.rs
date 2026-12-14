@@ -187,7 +187,7 @@ struct Lines {
 }
 
 /// Most card submissions touch only a few dirty intervals per copy.
-type CardDirtyRanges = smallvec::SmallVec<[(usize, usize); 4]>;
+pub(crate) type CardDirtyRanges = smallvec::SmallVec<[(usize, usize); 4]>;
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
