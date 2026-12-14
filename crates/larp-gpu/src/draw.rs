@@ -2682,6 +2682,14 @@ impl<T> Picks<T> {
         }
     }
 
+    /// A held slot is still live until the pool-return drain resolves it.
+    /// Keep its prior pick; all resolved states use the ordinary update path.
+    fn update_after_heap_mirror(&mut self, slot: u32, held: bool, now: Option<Picked<T>>) {
+        if !held {
+            self.update(slot, now);
+        }
+    }
+
     /// Returns the cached snapshot of `(shadow, min_from, max_to)` for every
     /// copy in `spans`, rebuilding only when a span was added, removed, or
     /// changed its outer endpoints.
@@ -5010,7 +5018,15 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
+            // A Radeon slot held while it is returned to the title pool is
+            // not yet a removal. Keep the previous pick until the drain
+            // resolves the slot, rather than dropping its live buffer copy.
+            let mirrored = handle.map(|handle| host.mirror_for_heap_pass(index, handle));
+            let (view, held) = match mirrored {
+                Some(crate::descriptor::host::Mirrored::Held) => (None, true),
+                Some(crate::descriptor::host::Mirrored::Resolved(view)) => (view, false),
+                None => (None, false),
+            };
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
@@ -5047,6 +5063,7 @@ impl State {
             if let Some((written, seq_then, ended_then)) = swept
                 && let before = picks.slots.get(&index)
                 && let Some(what) = Picks::unheard(before, view.is_some(), now.as_ref())
+                && !held
                 && !written
             {
                 // Named since the pass began, for the next pass: by a
@@ -5084,7 +5101,7 @@ impl State {
                     }
                 }
             }
-            picks.update(index, now);
+            picks.update_after_heap_mirror(index, held, now);
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
@@ -9611,6 +9628,29 @@ mod picks_tests {
             }
         }
         by_id.into_iter().map(|(id, (f, t))| (id, f, t)).collect()
+    }
+
+    #[test]
+    fn held_heap_slot_keeps_its_previous_pick_until_the_return_is_resolved() {
+        let mut picks = Picks::<u32>::default();
+        picks.update(
+            4,
+            Some(Picked {
+                copy: Some((Arc::new(7), 100, 200)),
+                watch: (100, 200),
+                entry: Some(9),
+            }),
+        );
+
+        picks.update_after_heap_mirror(4, true, None);
+        assert_eq!(picks.slots.len(), 1);
+        assert_eq!(picks.views, 1);
+        assert_eq!(snap_sorted(&mut picks), vec![(7, 100, 200)]);
+
+        picks.update_after_heap_mirror(4, false, None);
+        assert!(picks.slots.is_empty());
+        assert_eq!(picks.views, 0);
+        assert!(snap_sorted(&mut picks).is_empty());
     }
 
     #[test]
