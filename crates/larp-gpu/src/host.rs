@@ -7734,55 +7734,28 @@ fn late_line(frames: f64) {
     }
 }
 
-/// Scratch for the submission's declared shader-write batch. Its lifetime
-/// spans card planning and copyback, then the allocations return to this
-/// submission thread for the next batch.
+/// Builder-side hash tables for declared shader-write ranges. The range
+/// output itself remains an ordinary Vec because late submissions transfer it
+/// to the landing/relay thread with their fence-owned Sent record.
 #[derive(Default)]
 struct DeclaredWriteScratch {
-    back: Vec<Declared>,
     by_shadow: FastMap<usize, usize>,
     seen: FastSet<(usize, usize, usize)>,
-    back_ranges: Vec<Vec<(usize, usize)>>,
 }
 
 impl DeclaredWriteScratch {
-    fn recycle_back(&mut self) {
-        self.by_shadow.clear();
-        self.seen.clear();
-        for (_, mut ranges) in self.back.drain(..) {
-            ranges.clear();
-            if ranges.capacity() <= 256 && self.back_ranges.len() < 128 {
-                self.back_ranges.push(ranges);
-            }
-        }
-    }
-
     fn retained_bytes(&self) -> usize {
-        self.back.capacity().saturating_mul(std::mem::size_of::<Declared>())
-            .saturating_add(self.by_shadow.capacity().saturating_mul(std::mem::size_of::<(usize, usize)>()))
+        self.by_shadow.capacity().saturating_mul(std::mem::size_of::<(usize, usize)>())
             .saturating_add(self.seen.capacity().saturating_mul(std::mem::size_of::<(usize, usize, usize)>()))
-            .saturating_add(self.back_ranges.capacity().saturating_mul(std::mem::size_of::<Vec<(usize, usize)>>()))
-            .saturating_add(self.back_ranges.iter().fold(0usize, |bytes, ranges| {
-                bytes.saturating_add(ranges.capacity().saturating_mul(std::mem::size_of::<(usize, usize)>()))
-            }))
     }
 
     fn trim(&mut self) {
-        const ITEMS: usize = 4096;
-        const BACK_RANGES: usize = 128;
-        if self.back.capacity() > ITEMS {
-            self.back = Vec::new();
-        }
-        if self.by_shadow.capacity() > ITEMS {
+        if self.by_shadow.capacity() > 4096 {
             self.by_shadow = FastMap::default();
         }
-        if self.seen.capacity() > ITEMS * 2 {
+        if self.seen.capacity() > 8192 {
             self.seen = FastSet::default();
         }
-        if self.back_ranges.capacity() > BACK_RANGES {
-            self.back_ranges = Vec::new();
-        }
-        self.back_ranges.retain(|ranges| ranges.capacity() <= 256);
         if self.retained_bytes() > (1 << 20) {
             *self = Self::default();
         }
@@ -7794,39 +7767,12 @@ thread_local! {
         std::cell::RefCell::new(DeclaredWriteScratch::default());
 }
 
-/// A completed declaration batch returns its cleared allocations to the
-/// submission thread after the last card/copyback consumer is done.
-struct DeclaredWrites(Option<DeclaredWriteScratch>);
-
-impl std::ops::Deref for DeclaredWrites {
-    type Target = [Declared];
-
-    fn deref(&self) -> &Self::Target {
-        &self.0.as_ref().expect("live declared-write batch").back
-    }
-}
-
-impl Drop for DeclaredWrites {
-    fn drop(&mut self) {
-        let Some(mut scratch) = self.0.take() else { return };
-        scratch.recycle_back();
-        scratch.trim();
-        DECLARED_WRITE_SCRATCH.with(|slot| {
-            let mut spare = slot.borrow_mut();
-            if scratch.retained_bytes() > spare.retained_bytes() {
-                *spare = scratch;
-            }
-        });
-    }
-}
-
 /// Appends `range` to the slot for `key` in `out`, creating the slot via
 /// `make` on first sight and deduplicating identical ranges within it.
 fn push_declared_range<T>(
     out: &mut Vec<(T, Vec<(usize, usize)>)>,
     by_key: &mut FastMap<usize, usize>,
     seen: &mut FastSet<(usize, usize, usize)>,
-    range_spares: &mut Vec<Vec<(usize, usize)>>,
     key: usize,
     make: impl FnOnce() -> T,
     range: (usize, usize),
@@ -7836,9 +7782,7 @@ fn push_declared_range<T>(
     } else {
         let idx = out.len();
         by_key.insert(key, idx);
-        let mut ranges = range_spares.pop().unwrap_or_default();
-        ranges.clear();
-        out.push((make(), ranges));
+        out.push((make(), Vec::new()));
         idx
     };
     // Preserve first-seen ordering while avoiding a linear scan of every
@@ -7850,17 +7794,16 @@ fn push_declared_range<T>(
 
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
 /// One list's lock at a time: a submission may name a list twice.
-fn declared_writes(runs: &[&HostList]) -> DeclaredWrites {
+fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut scratch = DECLARED_WRITE_SCRATCH.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
-    scratch.back.clear();
     scratch.by_shadow.clear();
     scratch.seen.clear();
+    let mut back: Vec<Declared> = Vec::new();
     let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
         push_declared_range(
-            &mut scratch.back,
+            &mut back,
             &mut scratch.by_shadow,
             &mut scratch.seen,
-            &mut scratch.back_ranges,
             std::sync::Arc::as_ptr(shadow) as usize,
             || shadow.clone(),
             (address, address + len),
@@ -7880,7 +7823,14 @@ fn declared_writes(runs: &[&HostList]) -> DeclaredWrites {
         }
     }
     drop(add);
-    DeclaredWrites(Some(scratch))
+    scratch.trim();
+    DECLARED_WRITE_SCRATCH.with(|slot| {
+        let mut spare = slot.borrow_mut();
+        if scratch.retained_bytes() > spare.retained_bytes() {
+            *spare = scratch;
+        }
+    });
+    back
 }
 
 /// After `list` has run: the texels its read-backs copied into host
@@ -18973,10 +18923,9 @@ mod lazy_touch_and_submit_tests {
         let mut fast: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         let mut by_key: FastMap<usize, usize> = FastMap::default();
         let mut seen: FastSet<(usize, usize, usize)> = FastSet::default();
-        let mut range_spares = Vec::new();
         let mut linear: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         for &(key, range) in &fixed {
-            push_declared_range(&mut fast, &mut by_key, &mut seen, &mut range_spares, key, || key, range);
+            push_declared_range(&mut fast, &mut by_key, &mut seen, key, || key, range);
             linear_push_declared(&mut linear, key, range);
         }
         assert_eq!(fast, linear);
@@ -18991,14 +18940,13 @@ mod lazy_touch_and_submit_tests {
         let mut fast_fuzz: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         let mut by_key_fuzz: FastMap<usize, usize> = FastMap::default();
         let mut seen_fuzz: FastSet<(usize, usize, usize)> = FastSet::default();
-        let mut range_spares_fuzz = Vec::new();
         let mut linear_fuzz: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         for _ in 0..300 {
             let key = 0x1000 + (next() % 17) * 8;
             let addr = (next() % 12) * 64;
             let len = ((next() % 4) + 1) * 64;
             let range = (addr, addr + len);
-            push_declared_range(&mut fast_fuzz, &mut by_key_fuzz, &mut seen_fuzz, &mut range_spares_fuzz, key, || key, range);
+            push_declared_range(&mut fast_fuzz, &mut by_key_fuzz, &mut seen_fuzz, key, || key, range);
             linear_push_declared(&mut linear_fuzz, key, range);
         }
         assert_eq!(fast_fuzz, linear_fuzz);
