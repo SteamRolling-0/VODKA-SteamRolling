@@ -7382,19 +7382,23 @@ fn late_line(frames: f64) {
 fn push_declared_range<T>(
     out: &mut Vec<(T, Vec<(usize, usize)>)>,
     by_key: &mut FastMap<usize, usize>,
+    seen: &mut FastSet<(usize, usize, usize)>,
     key: usize,
     make: impl FnOnce() -> T,
     range: (usize, usize),
 ) {
-    if let Some(&idx) = by_key.get(&key) {
-        let ranges = &mut out[idx].1;
-        if !ranges.contains(&range) {
-            ranges.push(range);
-        }
+    let idx = if let Some(&idx) = by_key.get(&key) {
+        idx
     } else {
         let idx = out.len();
         by_key.insert(key, idx);
-        out.push((make(), vec![range]));
+        out.push((make(), Vec::new()));
+        idx
+    };
+    // Preserve first-seen ordering while avoiding a linear scan of every
+    // previously declared range for this shadow.
+    if seen.insert((key, range.0, range.1)) {
+        out[idx].1.push(range);
     }
 }
 
@@ -7403,10 +7407,12 @@ fn push_declared_range<T>(
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
     let mut by_shadow: FastMap<usize, usize> = FastMap::default();
+    let mut seen: FastSet<(usize, usize, usize)> = FastSet::default();
     let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
         push_declared_range(
             &mut back,
             &mut by_shadow,
+            &mut seen,
             std::sync::Arc::as_ptr(shadow) as usize,
             || shadow.clone(),
             (address, address + len),
@@ -18379,9 +18385,10 @@ mod lazy_touch_and_submit_tests {
         ];
         let mut fast: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         let mut by_key: FastMap<usize, usize> = FastMap::default();
+        let mut seen: FastSet<(usize, usize, usize)> = FastSet::default();
         let mut linear: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         for &(key, range) in &fixed {
-            push_declared_range(&mut fast, &mut by_key, key, || key, range);
+            push_declared_range(&mut fast, &mut by_key, &mut seen, key, || key, range);
             linear_push_declared(&mut linear, key, range);
         }
         assert_eq!(fast, linear);
@@ -18395,13 +18402,14 @@ mod lazy_touch_and_submit_tests {
         };
         let mut fast_fuzz: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         let mut by_key_fuzz: FastMap<usize, usize> = FastMap::default();
+        let mut seen_fuzz: FastSet<(usize, usize, usize)> = FastSet::default();
         let mut linear_fuzz: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         for _ in 0..300 {
             let key = 0x1000 + (next() % 17) * 8;
             let addr = (next() % 12) * 64;
             let len = ((next() % 4) + 1) * 64;
             let range = (addr, addr + len);
-            push_declared_range(&mut fast_fuzz, &mut by_key_fuzz, key, || key, range);
+            push_declared_range(&mut fast_fuzz, &mut by_key_fuzz, &mut seen_fuzz, key, || key, range);
             linear_push_declared(&mut linear_fuzz, key, range);
         }
         assert_eq!(fast_fuzz, linear_fuzz);
