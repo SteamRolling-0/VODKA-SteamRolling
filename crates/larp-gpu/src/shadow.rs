@@ -591,12 +591,14 @@ fn join_ranges_in_place(ranges: &mut Vec<(usize, usize)>) {
     ranges.truncate(written);
 }
 
-pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+pub(crate) fn card_dirty(sent_as: u64) -> smallvec::SmallVec<[(Arc<Shadow>, Vec<(usize, usize)>); 4]> {
     if !card_sweep_due(&CARD_ANY_DIRTY, &CARD_ACTIVE_SENT) {
-        return Vec::new();
+        return smallvec::SmallVec::new();
     }
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    let mut out = Vec::with_capacity(carded.len());
+    // Most submissions dirty only a small subset of the carded shadows.
+    // Grow on demand instead of reserving a slot for every live carded copy.
+    let mut out = smallvec::SmallVec::new();
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
     carded.retain(|weak| {
         let Some(shadow) = weak.upgrade() else {
