@@ -299,9 +299,10 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// own jobs; its own priorities and prefetch by motion stay its own.
 ///
 /// Stepped once a frame: up one level after [`RAISE_FRAMES`] frames in a row
-/// with refusals the elastic budget cannot absorb or the card's use past its target;
-/// down one after a calm of [`LOWER_FRAMES`] frames (no refusals, the pool
-/// under nine tenths of its budget, the card under its target), the calm
+/// with refusals the elastic budget cannot absorb or below the card's
+/// [pressure floor](Figures::pressure_floor). Down one after a calm of
+/// [`LOWER_FRAMES`] frames (no refusals, the pool under nine tenths of its
+/// budget, pressure above the card's floor), the calm
 /// asked for doubling each time a lowering is undone soon after
 /// ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`] doublings. A card with room
 /// stays at level 0: nothing changes there.
@@ -466,10 +467,10 @@ pub(crate) fn pressure_tick(frame: u64) {
     let delta = seen.sample(budget_total, space_total);
     let refused = delta.budget.saturating_add(delta.space);
     let next_budget = card.and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
-    let card_over = card.is_some_and(|f| f.used > f.target());
+    let card_floor = card.as_ref().map_or(0, Figures::pressure_floor);
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     let shortage = shortage(refused, delta.space, budget, next_budget);
-    if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card_over }) {
+    if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card_floor }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -477,7 +478,8 @@ pub(crate) fn pressure_tick(frame: u64) {
             budget_mb = budget >> 20,
             refused,
             shortage,
-            card_over,
+            card_over = card_floor != 0,
+            card_over_budget = card_floor == MOST_PRESSURE,
             "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
              chooses); the nearest keep their detail longest"
         );
@@ -930,7 +932,7 @@ mod tests {
         assert_eq!(mixed, 2);
         assert_eq!(run(&mut p, Sample { refused: mixed, ..PRESSED }, RAISE_FRAMES), [1]);
         let covered = shortage(102, 0, 4 * GIB, Some(4 * GIB + (32 << 20)));
-        let over = Sample { refused: covered, card_over: true, ..PRESSED };
+        let over = Sample { refused: covered, card_floor: CARD_OVER_MOST, ..PRESSED };
         assert_eq!(run(&mut p, over, RAISE_FRAMES * MOST_PRESSURE), [CARD_OVER_MOST]);
     }
 

@@ -90,8 +90,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PSO_BIND_TRACE_US",
     "LARP_PSO_PREBIND",
     "LARP_BG_ECORES",
-    "LARP_OPT_RECORD_PRIORITY",
-    "LARP_REFUSAL_PARK",
     "LARP_PIPELINE_BANNER",
     // Scheduling and input switches do not change a PSO (hodenbaer #1201).
     "LARP_PIPELINE_WORKERS",
@@ -366,11 +364,6 @@ fn load_from(dir: &Path, identity: [u8; IDENTITY], mode: Mode) -> (Loaded, &'sta
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
 pub(crate) fn mode() -> Mode {
     MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
-}
-
-/// Whether the manifest has changes waiting to be persisted.
-pub(crate) fn waiting() -> bool {
-    MANIFEST.get().is_some_and(|loaded| state(loaded).dirty)
 }
 
 /// The blob's name the manifest has for the title pipeline with `key`.
@@ -704,7 +697,6 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&float_bits.to_le_bytes());
     crate::shader_cache::hash_amd_settings(&mut hash);
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-    hash.update(&[u8::from(larp_shader::emit::native_fp16_enabled())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
@@ -886,10 +878,17 @@ mod tests {
             "LARP_NO_TEARING", "LARP_PERF_OVERLAY", "LARP_PANEL_SCALE", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
             "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
-            "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_SUBRENDER_WORKERS",
-            "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB",
-            "LARP_OPT_RECORD_PRIORITY", "LARP_REFUSAL_PARK",
-            "LARP_DATA_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
+            "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_DSTORAGE_PRIORITY",
+            "LARP_SUBRENDER_WORKERS", "LARP_ADAPTIVE_MIP_LIMITS",
+            "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB", "LARP_RECORD_PRIORITY", "LARP_TEXTURE_AT_CACHE",
+            "LARP_TITLE_PRIORITY_MAX", "LARP_AUDIO_LOGICAL_CAP", "LARP_AUDIO_TIMING",
+            "LARP_MIXER_CADENCE", "LARP_PIPELINE_RECOVERY",
+            "LARP_PIPELINE_WORKERS", "LARP_IN_WORLD_PIPELINE_WORKERS", "LARP_PRELOAD_THREADS", "LARP_PRELOAD_CPU",
+            "LARP_CONTROLS", "LARP_NV_COMPILER_PRIO", "LARP_LAZY_PIPELINES", "LARP_LAZY_DRAWN_REPLAY",
+            "LARP_CUT_PSO_PRELOAD", "LARP_WARM_SIBLINGS",
+            "LARP_DATA_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD", "LARP_AMD_FAST_FP",
+            "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS",
+            "LARP_DLSS_BIAS_MASK", "LARP_ALIAS_SHARE", "LARP_ALIAS_OWN", "LARP_ALIAS_WHOLE", "LARP_ALIAS_SHARE_MIN",
             "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
             "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB", "LARP_INFLATE_CACHE_MB", "LARP_INFLATE_STATS", "LARP_ARENA_KEEP",
             "LARP_CAPTURE", "LARP_CAPTURE_FULLRES", "LARP_CAPTURE_WORLD", "LARP_CAPTURE_WORLD_EVERY",

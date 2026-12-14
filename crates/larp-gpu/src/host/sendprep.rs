@@ -160,9 +160,6 @@ const K_HOST: u8 = 2;
 const K_COPY: u8 = 3;
 
 /// What a title list's host lists do at submission, as the checks need it.
-/// Resource keys only, collected across all title lists in the call.
-type TextureWrites = smallvec::SmallVec<[usize; 32]>;
-
 #[derive(Default)]
 struct Summary {
     weight: u64,
@@ -195,7 +192,7 @@ fn summary(
     let mut s = Summary::default();
     for h in hosts {
         let d = h.deferred();
-        // Avoid HostList::wrote here: it would lock again and clone each texture.
+        // HostList::wrote would lock again and clone every host texture.
         textures.extend(d.wrote.keys().copied());
         s.weight += 1;
         for step in &d.copies {
@@ -377,7 +374,7 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
         summary
     }).collect();
     // Check at the last planning step under host.submitted, after releasing
-    // line and every deferred lock. The registry is never held across submit.
+    // line and every deferred lock. Never hold the registry across submit.
     let cuts = cut_bounds_with(&sums, parts(), threshold, || {
         crate::copyback::buffers::will_copy(&textures)
     });
@@ -443,9 +440,8 @@ fn cut_bounds_with(
         }
     }
     add(MISSED, remaining as u64);
-    // A readback may consume a texture's host copy when it is created
-    // or when its first copy is owed. Keep all lists together so the copy
-    // remains behind the whole call, preserving the title's read timing.
+    // CUWF #1048: the title reads exposure targets without waiting. Keep
+    // their copies behind the whole call, as with send-as-prepared off.
     if bounds.len() == 1 {
         return Cuts::Fallback;
     }
@@ -535,7 +531,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             CALL.with(|c| {
                 *c.borrow_mut() = Some(Call {
                     mode: m,
-                    bounds: bounds,
+                    bounds,
                     summaries: Vec::new(),
                     run_ends,
                     group: 0,
@@ -804,7 +800,12 @@ mod tests {
 
     #[test]
     fn delayed_cut_consumes_all_targets_already_reached() {
-        let mut lists = [65, 64, 64, 66].map(|weight| Summary { weight, ..Summary::default() });
+        let mut lists = [65, 64, 64, 66].map(|weight| Summary {
+            weight,
+            ..Summary::default()
+        });
+        // The first boundary reaches the quarter but a setup sync blocks it.
+        // The next reaches half (rounded down), satisfying both targets.
         lists[1].run = true;
         assert_eq!(cut_bounds(&lists, 3), [0, 2, 4]);
         assert_eq!(cut_bounds(&lists, 2), [0, 2, 4]);

@@ -350,6 +350,9 @@ impl Replacements {
     /// must agree. A missing or refused sidecar never falls back to -O3.
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
         let base = self.files.get(&key)?;
+        if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
+            return None;
+        }
         if key == FACE_RIG && !face_rig_supported(
             larp_shader::emit::host_is_amd(),
             crate::host::on_wine(),
@@ -1468,13 +1471,14 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
-        // Replacement code has no translated-instruction write analysis.
-        memory_writes: Vec::new(),
-        memory_writes_complete: false,
-        root_uav_writes: Vec::new(),
-        root_uav_writes_complete: false,
-        table_uav_writes: Vec::new(),
-        table_uav_writes_complete: false,
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
     };
     for p in &native.layout {
         match p.root {

@@ -674,78 +674,13 @@ unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
-/// Retain a normal mip batch's operation storage between submissions, but do
-/// not pin a pathological burst's allocation to the submission thread.
-const OPS_SPARE_MAX_BYTES: usize = 256 << 10;
-thread_local! {
-    static OPS_SPARE: std::cell::RefCell<Vec<Op>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-fn recycle_vec<T>(
-    spare: &std::cell::RefCell<Vec<T>>,
-    mut items: Vec<T>,
-    max_bytes: usize,
-) {
-    // Release all resource references at the same point the former drop(items)
-    // occurred, while retaining only the allocation for a later batch.
-    items.clear();
-    if items.capacity().saturating_mul(std::mem::size_of::<T>()) > max_bytes {
-        return;
-    }
-    let mut spare = spare.borrow_mut();
-    if spare.capacity() < items.capacity() {
-        *spare = items;
-    }
-}
-
 fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
-/// Takes the queued operations, giving producers a recycled empty vector
-/// while the submission thread processes this batch.
+/// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    let spare = OPS_SPARE.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
-    std::mem::replace(
-        &mut *OPS.lock().unwrap_or_else(|e| e.into_inner()),
-        spare,
-    )
-}
-
-/// Recycles a completed batch after its resources have been retired.
-pub(crate) fn recycle(ops: Vec<Op>) {
-    OPS_SPARE.with(|slot| recycle_vec(slot, ops, OPS_SPARE_MAX_BYTES));
-}
-
-#[cfg(test)]
-mod ops_scratch_tests {
-    use super::recycle_vec;
-    use std::cell::RefCell;
-
-    #[test]
-    fn completed_batches_clear_entries_and_retain_bounded_capacity() {
-        let spare = RefCell::new(Vec::new());
-        let mut batch = Vec::with_capacity(64);
-        batch.extend(0..32usize);
-        recycle_vec(&spare, batch, usize::MAX);
-        assert!(spare.borrow().is_empty());
-        assert!(spare.borrow().capacity() >= 64);
-
-        let smaller = Vec::with_capacity(8);
-        recycle_vec(&spare, smaller, usize::MAX);
-        assert!(spare.borrow().is_empty());
-        assert!(spare.borrow().capacity() >= 64, "a smaller batch must not shrink the spare");
-    }
-
-    #[test]
-    fn oversized_batches_are_released_instead_of_retained() {
-        let spare = RefCell::new(Vec::new());
-        let oversized = Vec::<u8>::with_capacity(1024);
-        recycle_vec(&spare, oversized, 128);
-        assert!(spare.borrow().is_empty());
-        assert_eq!(spare.borrow().capacity(), 0);
-    }
+    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1596,9 +1531,6 @@ impl<T: Send + 'static> Ahead<T> {
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
 
-/// One CPU-detiled subresource and its placed upload footprint.
-type CpuDetilePart = (u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64);
-
 /// What a buffer's detiling made.
 struct Detiled {
     upload: Option<Op>,
@@ -1735,47 +1667,6 @@ fn relocated(
 /// level 0 is, where that is not the texture's own ([`Range::shifted`]).
 /// The bytes detiled are counted in `count`. With `hashes`, each piece
 /// detiled is hashed ([`Detiled::hashes`]).
-/// Groups parts by slice with inline storage for the common small array case.
-/// The single-slice fast path moves the input batch directly into one group;
-/// larger slice counts spill to the shared inline-to-hash index and are sorted
-/// afterwards to preserve the old BTreeMap iteration order.
-type SliceGroup<T> = (u32, smallvec::SmallVec<[T; 4]>);
-type SliceGroups<T> = smallvec::SmallVec<[SliceGroup<T>; 4]>;
-
-fn group_by_slice<T>(
-    parts: smallvec::SmallVec<[T; 4]>,
-    slice_of: impl Fn(&T) -> u32,
-) -> SliceGroups<T> {
-    let Some(first) = parts.first() else {
-        return SliceGroups::new();
-    };
-    let first_slice = slice_of(first);
-    if parts.iter().all(|part| slice_of(part) == first_slice) {
-        let mut grouped = SliceGroups::new();
-        grouped.push((first_slice, parts));
-        return grouped;
-    }
-
-    let mut grouped = SliceGroups::new();
-    let mut by_slice = crate::host::InlineMap::<u32, usize>::default();
-    for part in parts {
-        let slice = slice_of(&part);
-        let index = if let Some(&index) = by_slice.get(&slice) {
-            index
-        } else {
-            let index = grouped.len();
-            by_slice.insert(slice, index);
-            grouped.push((slice, smallvec::SmallVec::new()));
-            index
-        };
-        grouped[index].1.push(part);
-    }
-    // Preserve the old BTreeMap's ascending slice order after using the
-    // inline/hash lookup to avoid per-slice tree nodes.
-    grouped.sort_unstable_by_key(|(slice, _)| *slice);
-    grouped
-}
-
 #[allow(clippy::too_many_arguments)]
 fn detile(
     shape: &Shape,
@@ -1856,7 +1747,7 @@ fn detile(
     // Every other eligible piece is detiled by compute instead; a piece whose
     // GPU preparation declines (kill-switch, no pass, no scratch) stays here
     // and is detiled by the CPU as before.
-    let mut cpu_parts = smallvec::SmallVec::<[CpuDetilePart; 4]>::new();
+    let mut cpu_parts = Vec::new();
     for (level, slice, sub, f, rows, row_bytes, n) in parts {
         let source = (|| {
             if !gpu || cpu || hashes { return None; }
@@ -1894,33 +1785,22 @@ fn detile(
         return d;
     };
     let mut copies = Vec::with_capacity(cpu_parts.len());
-    // Keep the common one-slice path allocation-light. For arrays, bucket
-    // each part once instead of scanning every CPU part again for every slice.
-    let grouped = group_by_slice(cpu_parts, |part| part.1);
-    for (slice, these) in grouped {
-        // A whole texture already has the exact layout; borrow it rather than
-        // cloning its mip table once per array slice.
-        let relocated_layout = if whole {
-            None
-        } else {
-            Some(relocated(layout, slice, offset, len, &pieces, shift))
-        };
-        let (r, in_layout): (&larp_formats::texture::Layout, u32) =
-            relocated_layout.as_ref().map_or((layout, slice), |r| (r, 0));
-        let detile_parts: smallvec::SmallVec<[crate::texture::Part; 4]> = these
+    let slices: BTreeSet<u32> = cpu_parts.iter().map(|p| p.1).collect();
+    for slice in slices {
+        // (The title's slice in the layout as it is; the one slice of a
+        // relocated one.)
+        let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
+        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
+            cpu_parts.iter().filter(|p| p.1 == slice).collect();
+        let detile_parts: Vec<crate::texture::Part> = these
             .iter()
-            .map(|&(mip, _, _, footprint, rows, _, _)| crate::texture::Part {
-                mip: mip - shift,
-                slice: in_layout,
-                footprint,
-                rows,
-            })
+            .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
+        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
-        for &(level, slice, sub, f, rows, row_bytes, _) in &these {
+        for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
             d.done.push((level, slice));
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
@@ -2273,21 +2153,6 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// submissions running at the drop have finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 3;
 
-/// Retire the completed, sufficiently old prefix of the dropped-texture queue.
-/// Entries are appended under the MIPS lock with nondecreasing submission and
-/// frame counters, so a later entry can never expire before an earlier one.
-fn retire_going(going: &mut VecDeque<(u64, u64, u64)>, finished: u64, frame: u64) -> u64 {
-    let mut retired_bytes = 0u64;
-    while going.front().is_some_and(|&(started, at, _)| {
-        finished >= started && frame.saturating_sub(at) >= GOING_FRAMES
-    }) {
-        if let Some((_, _, bytes)) = going.pop_front() {
-            retired_bytes = retired_bytes.saturating_add(bytes);
-        }
-    }
-    retired_bytes
-}
-
 /// A texture of the store.
 struct Stored {
     hosted: Arc<Hosted>,
@@ -2314,8 +2179,6 @@ struct Store {
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
-    /// Bytes in `going`: updated with each queue push and FIFO retirement.
-    going_bytes: u64,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
@@ -2411,9 +2274,7 @@ impl Store {
         }
         self.looked = Some(frame);
         let finished = crate::host::finished();
-        let retired_bytes = retire_going(&mut self.going, finished, frame);
-        debug_assert!(self.going_bytes >= retired_bytes);
-        self.going_bytes = self.going_bytes.saturating_sub(retired_bytes);
+        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
@@ -2422,14 +2283,13 @@ impl Store {
         };
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
+        let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
-        // Maintained by drop_named() and retire_going(): pressure can account
-        // for pending frees without walking the queue.
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + self.going_bytes;
+        let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
@@ -2477,7 +2337,6 @@ impl Store {
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going_bytes = self.going_bytes.saturating_add(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
@@ -2546,13 +2405,6 @@ fn try_trim(mips: &Mutex<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
     true
 }
 
-/// Whether texture compaction runs; enabled by default and opt-out with
-/// `LARP_COMPACT_TEXTURES=0` for a matched A/B comparison.
-fn compact_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_COMPACT_TEXTURES").as_deref() != Ok("0"))
-}
-
 // ---------------------------------------------------------------------------
 // Compaction. (LarpCity PR #5691.)
 //
@@ -2582,9 +2434,10 @@ fn compact_enabled() -> bool {
 // (`object_asked`: the object has the texture itself) and its upload has
 // gone. Textures of several planes are left where they are.
 //
-// By default, submit checks fragmentation under card pressure, outside the
-// handles lock. LARP_COMPACT_TEXTURES=0 opts out; "always" forces checks
-// even when the card is below its budget target.
+// By default, submit places textures under pressure, outside the handles
+// lock. LARP_COMPACT_TEXTURES=worker tests background placement under the
+// same pressure policy. Both publish on submit. 0 disables compaction,
+// and always forces fragmentation checks even without pressure.
 
 /// The most bytes and textures moved at one look.
 const COMPACT_MOST_BYTES: u64 = 32 << 20;
@@ -2599,6 +2452,23 @@ const COMPACT_MOST_REFUSED: u32 = 4;
 /// Since the start: textures moved and their bytes, kept ones dropped from
 /// sparse heaps, moves refused.
 static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CompactionMode {
+    Off,
+    UnderPressure,
+    Always,
+    Worker,
+}
+
+fn compaction_mode(value: Option<&str>) -> CompactionMode {
+    match value {
+        Some("0") => CompactionMode::Off,
+        Some(v) if v.trim().eq_ignore_ascii_case("worker") => CompactionMode::Worker,
+        Some(v) if v.trim().eq_ignore_ascii_case("always") => CompactionMode::Always,
+        _ => CompactionMode::UnderPressure,
+    }
+}
 
 /// The subresources of a texture of `desc` with one plane; none for a format
 /// of several planes (depth with stencil, video).
@@ -2699,100 +2569,6 @@ fn compaction_pressure(figures: Option<(crate::cardmem::Figures, u64)>, always: 
         _ if always => Some(false),
         _ => None,
     }
-}
-
-/// Index the sparse-heap ordering once per compaction pass. The first
-/// occurrence wins if an allocator ever reports a duplicate heap ID.
-fn heap_ranks(sparse: &[u64]) -> HashMap<u64, usize> {
-    let mut ranks = HashMap::with_capacity(sparse.len());
-    for (rank, &heap) in sparse.iter().enumerate() {
-        ranks.entry(heap).or_insert(rank);
-    }
-    ranks
-}
-
-fn compact(m: &mut Mips, sparse: &[u64]) {
-    let Some(host) = crate::host::host() else { return };
-    let ranks = heap_ranks(sparse);
-    // Kept textures there go first: nothing shows them.
-    let frame = crate::frame::current();
-    let dropped = m.store.drop_where(frame, |s| ranks.contains_key(&s.hosted.heap()));
-    COMPACTED[2].fetch_add(dropped, Relaxed);
-    // The shown textures there, by texture: the handles showing each.
-    struct Group {
-        rank: usize,
-        hosted: Arc<Hosted>,
-        name: Option<Name>,
-        handles: Vec<u64>,
-    }
-    let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
-    let mut blocked: HashSet<*const Hosted> = HashSet::new();
-    for (index, slot) in m.slots.iter().enumerate() {
-        let Some(r) = slot.record.as_ref() else { continue };
-        let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
-        let Some(&at) = ranks.get(&hosted.heap()) else { continue };
-        let key = Arc::as_ptr(hosted);
-        let movable = r.changes.is_empty()
-            && hosted.settled()
-            && r.loaded.as_ref().is_none_or(|l| l.objects == 0 && l.landing.is_none() && l.readback.on_card(hosted));
-        if !movable {
-            blocked.insert(key);
-            continue;
-        }
-        let handle = handle_of(index as u32, slot.generation);
-        groups
-            .entry(key)
-            .or_insert_with(|| Group { rank: at, hosted: hosted.clone(), name: r.shown_name, handles: Vec::new() })
-            .handles
-            .push(handle);
-    }
-    let mut order: Vec<Group> = groups
-        .into_iter()
-        .filter(|(key, g)| {
-            !blocked.contains(key)
-                && match g.name {
-                    // Every user of it shows it: no open change took it.
-                    Some(name) => m
-                        .store
-                        .by_name
-                        .get(&name)
-                        .is_some_and(|s| Arc::ptr_eq(&s.hosted, &g.hosted) && s.users as usize == g.handles.len()),
-                    None => g.handles.len() == 1,
-                }
-        })
-        .map(|(_, g)| g)
-        .collect();
-    order.sort_by_key(|g| g.rank);
-    let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
-    for g in order {
-        if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
-            break;
-        }
-        let Some(old) = g.hosted.made() else { continue };
-        let Some(count) = single_plane_subresources(g.hosted.desc()) else { continue };
-        let Some((texture, size)) = crate::texheap::relocate(host, old) else {
-            refused += 1;
-            COMPACTED[3].fetch_add(1, Relaxed);
-            continue;
-        };
-        let new = g.hosted.moved(texture, size);
-        let mut ops = vec![Op::Copy { from: g.hosted.clone(), into: new.clone(), subresources: (0..count).map(|i| (i, i)).collect() }];
-        for &handle in &g.handles {
-            let Ok(r) = record_in(&mut m.slots, handle) else { continue };
-            let Some((first, shape, _)) = r.shown.clone() else { continue };
-            exchange(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops));
-            r.shown = Some((first, shape, new.clone()));
-        }
-        if let Some(s) = g.name.and_then(|name| m.store.by_name.get_mut(&name))
-            && Arc::ptr_eq(&s.hosted, &g.hosted)
-        {
-            s.hosted = new;
-        }
-        moved += 1;
-        bytes += size;
-    }
-    COMPACTED[0].fetch_add(moved as u64, Relaxed);
-    COMPACTED[1].fetch_add(bytes, Relaxed);
 }
 
 /// The compaction since the start (the budget's line, `crate::cardmem`):
@@ -3934,9 +3710,7 @@ const EARLY_PANICKED: usize = 51;
 const DEFERRED: usize = 52;
 const FALLBACK: usize = 53;
 const LANDING_US: usize = 54;
-const GPU_DETILE_GROUPS: usize = 55;
-const GPU_DETILE_DISPATCHES: usize = 56;
-const COUNTS: usize = 57;
+const COUNTS: usize = 55;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -3946,14 +3720,6 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = (i, n, &FRAME);
-}
-
-/// One grouped GPU detile operation and the number of mip dispatches it contains.
-/// Compiled only for diagnostics so release recording has no counter overhead.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn gpu_detile_group(dispatches: u64) {
-    add(GPU_DETILE_GROUPS, 1);
-    add(GPU_DETILE_DISPATCHES, dispatches);
 }
 
 /// The drain made `n` slots showing a handle again (`Host::texture_send`).
@@ -3996,14 +3762,6 @@ pub(crate) fn line(frames: f64) {
                 c[SLOTS_REMADE],
                 c[OBJECTS_ASKED],
             );
-            if c[GPU_DETILE_GROUPS] > 0.0 {
-                tracing::debug!(
-                    "GPU mip detile per frame: batches {:.2}, dispatches {:.2}, coalesced dispatches {:.2}",
-                    c[GPU_DETILE_GROUPS],
-                    c[GPU_DETILE_DISPATCHES],
-                    (c[GPU_DETILE_DISPATCHES] - c[GPU_DETILE_GROUPS]).max(0.0),
-                );
-            }
             let images = c[IMAGES_CARD].max(f64::MIN_POSITIVE);
             tracing::debug!(
                 "loaded handles per frame: handed out {:.2}, released {:.2} ({:.2} named by nothing when made); detiled {:.2} MB ({:.2} queued, {:.2} inline, {:.3} ms waiting); {:.2} MB staged; resource objects made at a handle {:.2}; level images from upload memory {:.2}, read back from the card {:.2} (waited {:.3} ms each); pages given up {:.3} MB (discarded {:.3}, reset {:.3}); texture bytes on shared pages {:.3} MB; textures outside the arena {:.2} ({:.3} MB); noted textures not taken (released, or outside the place's chunks) {:.2}",
@@ -4236,65 +3994,6 @@ mod row_tests {
 }
 
 #[cfg(test)]
-mod going_tests {
-    use super::retire_going;
-    use std::collections::VecDeque;
-
-    #[test]
-    fn retires_only_the_prefix_that_is_both_finished_and_old_enough() {
-        let mut going = VecDeque::from([
-            (2, 1, 100),
-            (4, 2, 200),
-            (5, 3, 300),
-        ]);
-
-        assert_eq!(retire_going(&mut going, 2, 4), 100);
-        assert_eq!(going, VecDeque::from([(4, 2, 200), (5, 3, 300)]));
-
-        assert_eq!(retire_going(&mut going, 4, 5), 200);
-        assert_eq!(going, VecDeque::from([(5, 3, 300)]));
-
-        assert_eq!(retire_going(&mut going, 5, 6), 300);
-        assert!(going.is_empty());
-    }
-
-    #[test]
-    fn a_recent_oldest_entry_keeps_newer_entries_queued() {
-        let mut going = VecDeque::from([
-            (1, 10, 100),
-            (1, 11, 200),
-        ]);
-
-        assert_eq!(retire_going(&mut going, 1, 12), 0);
-        assert_eq!(going, VecDeque::from([(1, 10, 100), (1, 11, 200)]));
-
-        assert_eq!(retire_going(&mut going, 1, 13), 100);
-        assert_eq!(going, VecDeque::from([(1, 11, 200)]));
-    }
-}
-
-#[cfg(test)]
-mod compaction_rank_tests {
-    use super::heap_ranks;
-
-    #[test]
-    fn heap_rank_index_preserves_sparse_order_and_first_match() {
-        let sparse = [0x90, 0x30, 0x70, 0x90];
-        let ranks = heap_ranks(&sparse);
-        assert_eq!(ranks.len(), 3);
-        assert_eq!(ranks.get(&0x90), Some(&0));
-        assert_eq!(ranks.get(&0x30), Some(&1));
-        assert_eq!(ranks.get(&0x70), Some(&2));
-        assert_eq!(ranks.get(&0x11), None);
-    }
-
-    #[test]
-    fn empty_sparse_heap_list_has_no_candidates() {
-        assert!(heap_ranks(&[]).is_empty());
-    }
-}
-
-#[cfg(test)]
 mod kept_limit_tests {
     use super::{AtomicU64, CompactionMode, Mips, Mutex, Relaxed, compaction_mode, compaction_pressure, kept_limit, try_trim};
     use crate::cardmem::{Figures, compaction_threshold_for};
@@ -4426,71 +4125,5 @@ mod read_pool_tests {
         // SAFETY: as above.
         unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
         assert!(next.cap >= next.len);
-    }
-}
-
-
-#[cfg(test)]
-mod slice_group_tests {
-    use super::*;
-
-    fn plain(
-        groups: &SliceGroups<(u32, u32)>,
-    ) -> Vec<(u32, Vec<(u32, u32)>)> {
-        groups
-            .iter()
-            .map(|(slice, parts)| (*slice, parts.iter().copied().collect()))
-            .collect()
-    }
-
-    #[test]
-    fn groups_in_slice_order_and_preserves_each_slices_part_order() {
-        let mut parts = smallvec::SmallVec::<[(u32, u32); 4]>::new();
-        parts.extend([(2, 0), (0, 3), (1, 1), (2, 1), (0, 4), (1, 2)]);
-        let grouped = group_by_slice(parts, |part| part.0);
-        assert_eq!(
-            plain(&grouped),
-            vec![
-                (0, vec![(0, 3), (0, 4)]),
-                (1, vec![(1, 1), (1, 2)]),
-                (2, vec![(2, 0), (2, 1)]),
-            ],
-        );
-        assert_eq!(grouped.capacity(), 4, "three slice groups should stay inline");
-        assert!(grouped.iter().all(|(_, parts)| parts.capacity() == 4));
-    }
-
-    #[test]
-    fn single_slice_keeps_input_order_and_moves_the_batch_inline() {
-        let mut parts = smallvec::SmallVec::<[(u32, u32); 4]>::new();
-        parts.extend([(5, 2), (5, 0), (5, 1)]);
-        let grouped = group_by_slice(parts, |part| part.0);
-        assert_eq!(plain(&grouped), vec![(5, vec![(5, 2), (5, 0), (5, 1)])]);
-        assert_eq!(grouped.capacity(), 4);
-        assert_eq!(grouped[0].1.capacity(), 4);
-    }
-
-    #[test]
-    fn many_slices_spill_both_levels_without_changing_order() {
-        let mut parts = smallvec::SmallVec::<[(u32, u32); 4]>::new();
-        for slice in (0..12).rev() {
-            for item in 0..6 {
-                parts.push((slice, item));
-            }
-        }
-        let grouped = group_by_slice(parts, |part| part.0);
-        let expected = (0..12)
-            .map(|slice| (slice, (0..6).map(|item| (slice, item)).collect()))
-            .collect::<Vec<_>>();
-        assert_eq!(plain(&grouped), expected);
-        assert!(grouped.capacity() > 4, "more than four slices should spill the outer group list");
-        assert!(grouped.iter().all(|(_, parts)| parts.capacity() > 4),
-            "six parts per slice should spill each inner list");
-    }
-
-    #[test]
-    fn empty_input_has_no_groups() {
-        let parts = smallvec::SmallVec::<[(u32, u32); 4]>::new();
-        assert!(group_by_slice(parts, |part| part.0).is_empty());
     }
 }

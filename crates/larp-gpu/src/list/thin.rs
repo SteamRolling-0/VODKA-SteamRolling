@@ -554,42 +554,6 @@ pub(crate) struct Recording {
     translated: AtomicU64,
 }
 
-// Only allocated for LARP_THIN_TRACE_MS. Times span the recording's entire
-// lifetime and overlap the submission, so they must never be added to it.
-type SlowCommand = (u64, u64, u64); // opcode, call index in chunk, microseconds
-
-#[derive(Default, Clone, Copy)]
-struct RecordingTrace {
-    queued: Option<std::time::Instant>,
-    finished: Option<std::time::Instant>,
-    queue_us: u64,
-    translate_us: u64,
-    longest_chunk_us: u64,
-    longest_command: Option<SlowCommand>,
-    handoffs: usize,
-}
-
-impl RecordingTrace {
-    fn resume(&mut self, now: std::time::Instant) {
-        if let Some(queued) = self.queued.take() {
-            self.queue_us += now.saturating_duration_since(queued).as_micros() as u64;
-        }
-    }
-
-    fn chunk(&mut self, us: u64) {
-        self.translate_us += us;
-        self.longest_chunk_us = self.longest_chunk_us.max(us);
-    }
-
-    fn command(&mut self, command: Option<SlowCommand>) {
-        if let Some(command) = command
-            && self.longest_command.is_none_or(|old| command.2 > old.2)
-        {
-            self.longest_command = Some(command);
-        }
-    }
-}
-
 #[derive(Default)]
 struct Inner {
     trace: Option<Arc<RecordingTrace>>,
@@ -756,18 +720,6 @@ impl Recording {
         !result.timed_out()
     }
 
-    /// Wait for CLOSE without periodic polling. The caller holds the inner
-    /// lock, so a worker cannot publish completion between the final check
-    /// and registering this waiter; the closing worker observes the waiter
-    /// and notifies after releasing the same lock.
-    fn wait_until_done(&self, mut inner: std::sync::MutexGuard<'_, Inner>) {
-        self.waiters.fetch_add(1, AcqRel);
-        while !self.done() {
-            inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
-        self.waiters.fetch_sub(1, Release);
-    }
-
     fn run_guarded(self: &Arc<Self>) {
         // An inline caller must finish its work before returning.
         let _ = self.run_slice(false);
@@ -782,20 +734,16 @@ impl Recording {
     /// completion with taking the next chunk under a single `self.inner` lock.
     fn run(self: &Arc<Self>, worker: bool) -> Option<Arc<Self>> {
         let mut completed = 0usize;
-        let mut prev: Option<(Vec<u64>, bool, Option<SlowCommand>)> = None;
+        let mut prev: Option<(Vec<u64>, bool)> = None;
         let mut tracing = false;
         let mut timing = None;
         let mut back: This = std::ptr::null();
         loop {
             let (chunk, wake_done) = {
                 let mut inner = held(&self.inner);
-                if let Some((done_chunk, closed, slowest_command)) = prev.take() {
-                    if let Some(t) = &mut inner.trace {
-                        t.chunk(chunk_us);
-                        t.command(slowest_command);
-                        if closed {
-                            t.finished = Some(std::time::Instant::now());
-                        }
+                if let Some((done_chunk, closed)) = prev.take() {
+                    if let Some(t) = inner.trace_mut() && let Some(sample) = timing.take() {
+                        t.chunk(sample);
                     }
                     inner.finish_chunk(done_chunk);
                     inner.advance(&self.translated);
@@ -882,12 +830,12 @@ impl Recording {
                 self.moved.notify_all();
             }
             // (A global table is read under [`reading`], at each draw.)
-            let start = tracing.then(std::time::Instant::now);
-            let (_calls, closed, slowest_command) = translate(back, &chunk, &self.abandoned, tracing);
+            let start = tracing.then(trace::Start::now);
+            let (calls, closed) = translate(back, &chunk, &self.abandoned);
             if let Some(start) = start {
                 timing = Some(start.finish(calls, closed, worker));
             }
-            prev = Some((chunk, closed, slowest_command));
+            prev = Some((chunk, closed));
         }
     }
 }
@@ -962,45 +910,28 @@ fn threads() -> usize {
     (cpus / 2).clamp(2, 8)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ThreadCores {
-    All,
-    Frame,
-    Background,
+fn priority_for(asked: Option<&str>) -> i32 {
+    i32::from(!matches!(asked.map(str::trim), Some("0" | "normal" | "off" | "NORMAL" | "OFF")))
 }
 
-/// Placement of deferred-list translators. The default is unchanged: use all
-/// process processors. On hybrid CPUs, "background" keeps these CPU-heavy
-/// workers on the efficiency cores while the title/frame threads use P-cores.
-fn thread_cores_for(value: Option<&str>) -> ThreadCores {
-    match value.map(str::trim) {
-        Some("1") => ThreadCores::Frame,
-        Some(value)
-            if value.eq_ignore_ascii_case("fast") || value.eq_ignore_ascii_case("pcores") =>
-        {
-            ThreadCores::Frame
-        }
-        Some(value)
-            if value.eq_ignore_ascii_case("background") || value.eq_ignore_ascii_case("ecores") =>
-        {
-            ThreadCores::Background
-        }
-        _ => ThreadCores::All,
-    }
+pub(super) fn priority() -> i32 {
+    static PRIORITY: OnceLock<i32> = OnceLock::new();
+    *PRIORITY.get_or_init(|| priority_for(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
 }
 
 fn start() {
     let n = threads();
     let boost_prio = priority() > 0;
-    let cores = thread_cores_for(std::env::var("LARP_THIN_CORES").ok().as_deref());
+    let fast_cores = matches!(
+        std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
+        Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
+    );
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
-            match cores {
-                ThreadCores::Frame => crate::host::frame_thread(),
-                ThreadCores::Background => crate::host::background_thread(true),
-                ThreadCores::All => {}
+            if fast_cores {
+                crate::host::frame_thread();
             }
             if boost_prio {
                 crate::host::disable_thread_power_throttling();
@@ -1037,11 +968,7 @@ fn start() {
         threads = n,
         largest_first = largest_first(),
         priority = if boost_prio { "above_normal" } else { "normal" },
-        cores = match cores {
-            ThreadCores::Frame => "fast",
-            ThreadCores::Background => "background",
-            ThreadCores::All => "all",
-        },
+        cores = if fast_cores { "fast" } else { "all" },
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
     );
 }
@@ -1093,17 +1020,13 @@ pub(crate) fn submitted_as(this: This) -> This {
     }
 }
 
-fn largest_first_for(value: Option<&str>) -> bool {
-    !matches!(
-        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("0" | "off" | "false" | "no")
-    )
-}
-
 fn largest_first() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        largest_first_for(std::env::var("LARP_THIN_LARGEST_FIRST").ok().as_deref())
+        matches!(
+            std::env::var("LARP_THIN_LARGEST_FIRST").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "true")
+        )
     })
 }
 
@@ -1224,7 +1147,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             let inner = held(&target.inner);
             if !target.done() {
                 let start = (threshold != 0).then(std::time::Instant::now);
-                target.wait_until_done(inner);
+                target.wait_for_change(inner, true, std::time::Duration::from_millis(1));
                 if let Some(start) = start {
                     sleep_us += start.elapsed().as_micros() as u64;
                     waits += 1;
@@ -1265,19 +1188,8 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             other_us = total_us.saturating_sub(closed_us + inline_us + sleep_us),
             "deferred lists: submission time on the calling thread"
         );
-        if let Some((finished, t, chunks)) = last_done {
-            tracing::info!(
-                finished_after_submit_us = finished.duration_since(thin_t0).as_micros() as u64,
-                queue_us = t.queue_us,
-                translate_us = t.translate_us,
-                longest_chunk_us = t.longest_chunk_us,
-                longest_command = t.longest_command.map_or("none", |(op, _, _)| command_name(op)),
-                longest_command_opcode = t.longest_command.map(|(op, _, _)| op),
-                longest_command_call = t.longest_command.map(|(_, call, _)| call),
-                longest_command_us = t.longest_command.map(|(_, _, us)| us),
-                handoffs = t.handoffs, chunks,
-                "deferred lists: lifetime of the last recording to finish in this batch"
-            );
+        if let Some(t) = last_done {
+            t.report(thin_t0);
         }
     }
     out
@@ -1896,103 +1808,14 @@ fn commands(mut stream: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
     })
 }
 
-/// Record per-command cost only when `LARP_THIN_TRACE_MS` is enabled.
-#[inline]
-fn note_command_time(
-    started: Option<std::time::Instant>,
-    opcode: u64,
-    call: u64,
-    slowest: &mut Option<SlowCommand>,
-) {
-    let Some(started) = started else { return };
-    let us = started.elapsed().as_micros() as u64;
-    if slowest.is_none_or(|old| us > old.2) {
-        *slowest = Some((opcode, call, us));
-    }
-}
-
-/// Names for command opcodes in deferred-list diagnostics.
-fn command_name(opcode: u64) -> &'static str {
-    match opcode {
-        x if x == Plain::TOPOLOGY as u64 => "TOPOLOGY",
-        x if x == Plain::STENCIL_REF as u64 => "STENCIL_REF",
-        x if x == Plain::DEPTH_BOUNDS as u64 => "DEPTH_BOUNDS",
-        x if x == Plain::QUAD_MASK as u64 => "QUAD_MASK",
-        x if x == Plain::COMPUTE_CONSTANT as u64 => "COMPUTE_CONSTANT",
-        x if x == Plain::GRAPHICS_CONSTANT as u64 => "GRAPHICS_CONSTANT",
-        x if x == Plain::COMPUTE_VIEW as u64 => "COMPUTE_VIEW",
-        x if x == Plain::GRAPHICS_VIEW as u64 => "GRAPHICS_VIEW",
-        x if x == Plain::SET_PIPELINE as u64 => "SET_PIPELINE",
-        x if x == Plain::DRAW as u64 => "DRAW",
-        x if x == Plain::DRAW_INDEXED as u64 => "DRAW_INDEXED",
-        x if x == Plain::DISPATCH as u64 => "DISPATCH",
-        x if x == Plain::DISPATCH_X as u64 => "DISPATCH_X",
-        x if x == Plain::DISPATCH_MESH as u64 => "DISPATCH_MESH",
-        x if x == Plain::DISPATCH_MESH_X as u64 => "DISPATCH_MESH_X",
-        x if x == Plain::COPY_BUFFER as u64 => "COPY_BUFFER",
-        x if x == Plain::COPY_RESOURCE as u64 => "COPY_RESOURCE",
-        x if x == Plain::COPY_RESOURCE_X as u64 => "COPY_RESOURCE_X",
-        x if x == Plain::COPY_MEMORY as u64 => "COPY_MEMORY",
-        x if x == Plain::RESOLVE as u64 => "RESOLVE",
-        x if x == Plain::BEGIN_QUERY as u64 => "BEGIN_QUERY",
-        x if x == Plain::END_QUERY as u64 => "END_QUERY",
-        x if x == Plain::RESOLVE_QUERIES as u64 => "RESOLVE_QUERIES",
-        x if x == Plain::EXECUTE_INDIRECT as u64 => "EXECUTE_INDIRECT",
-        x if x == Plain::WRITE32 as u64 => "WRITE32",
-        x if x == Plain::WRITE64 as u64 => "WRITE64",
-        x if x == Plain::WAIT_VALUE as u64 => "WAIT_VALUE",
-        x if x == Plain::WAIT_VALUE64 as u64 => "WAIT_VALUE64",
-        x if x == Plain::SYNC_CACHE as u64 => "SYNC_CACHE",
-        x if x == Plain::SYNC_WAIT as u64 => "SYNC_WAIT",
-        RESET => "RESET",
-        CLOSE => "CLOSE",
-        UPLOAD => "UPLOAD",
-        BARRIER => "BARRIER",
-        BARRIER_GROUPS => "BARRIER_GROUPS",
-        VIEWPORTS => "VIEWPORTS",
-        SCISSORS => "SCISSORS",
-        BLEND_FACTOR => "BLEND_FACTOR",
-        HEAPS => "HEAPS",
-        COMPUTE_CONSTANTS => "COMPUTE_CONSTANTS",
-        GRAPHICS_CONSTANTS => "GRAPHICS_CONSTANTS",
-        INDEX_BUFFER => "INDEX_BUFFER",
-        VERTEX_BUFFERS => "VERTEX_BUFFERS",
-        TARGETS => "TARGETS",
-        CLEAR_RTV => "CLEAR_RTV",
-        CLEAR_DSV => "CLEAR_DSV",
-        COPY_TEXTURE => "COPY_TEXTURE",
-        TABLE => "TABLE",
-        ROOT_VIEW => "ROOT_VIEW",
-        _ => "UNKNOWN",
-    }
-}
-
-/// Makes the calls of a stream on `list`: how many, whether the last
-/// one closed it, and (only when explicitly tracing) the slowest command.
-fn translate(
-    list: This,
-    stream: &[u64],
-    abandoned: &AtomicBool,
-    profile_commands: bool,
-) -> (u64, bool, Option<SlowCommand>) {
-    if profile_commands {
-        translate_inner::<true>(list, stream, abandoned)
-    } else {
-        translate_inner::<false>(list, stream, abandoned)
-    }
-}
-
-fn translate_inner<const PROFILE_COMMANDS: bool>(
-    list: This,
-    stream: &[u64],
-    abandoned: &AtomicBool,
-) -> (u64, bool, Option<SlowCommand>) {
+/// Makes the calls of a stream on `list`: how many, and whether the last
+/// one closed it. A recording let go of passes its calls over (all but
+/// its reset and close, and the upload blocks it took).
+fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
     let (mut calls, mut closed) = (0, false);
     let mut skip = abandoned.load(Acquire);
-    let mut slowest_command = None;
     for (op, w) in commands(stream) {
         calls += 1;
-        let started = PROFILE_COMMANDS.then(std::time::Instant::now);
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
         }
@@ -2005,21 +1828,12 @@ fn translate_inner<const PROFILE_COMMANDS: bool>(
             if back.host.is_some() && !skip {
                 back.state.lock().unwrap_or_else(|e| e.into_inner()).upload_block(place, size);
             }
-            if PROFILE_COMMANDS {
-                note_command_time(started, op, calls, &mut slowest_command);
-            }
             continue;
         }
         if skip && op != CLOSE && op != RESET {
-            if PROFILE_COMMANDS {
-                note_command_time(started, op, calls, &mut slowest_command);
-            }
             continue;
         }
         if run_plain(op, list, w) {
-            if PROFILE_COMMANDS {
-                note_command_time(started, op, calls, &mut slowest_command);
-            }
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
@@ -2040,9 +1854,6 @@ fn translate_inner<const PROFILE_COMMANDS: bool>(
                 let carried = w.get(1) == Some(&1);
                 if !carried {
                     super::barrier_groups(list, n as u32, std::ptr::null());
-                    if PROFILE_COMMANDS {
-                        note_command_time(started, op, calls, &mut slowest_command);
-                    }
                     continue;
                 }
                 let mut groups: Vec<Group> = Vec::with_capacity(n);
@@ -2121,11 +1932,8 @@ fn translate_inner<const PROFILE_COMMANDS: bool>(
             }
             _ => {}
         }
-        if PROFILE_COMMANDS {
-            note_command_time(started, op, calls, &mut slowest_command);
-        }
     }
-    (calls, closed, slowest_command)
+    (calls, closed)
 }
 
 /// The table of a list whose calls are written down: that of the others
@@ -2228,15 +2036,31 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn largest_first_defaults_on_and_can_be_disabled() {
-        assert!(largest_first_for(None));
-        assert!(largest_first_for(Some("1")));
-        assert!(largest_first_for(Some("on")));
-        assert!(largest_first_for(Some("true")));
-        assert!(!largest_first_for(Some("0")));
-        assert!(!largest_first_for(Some("off")));
-        assert!(!largest_first_for(Some("false")));
-        assert!(!largest_first_for(Some("no")));
+    fn submitted_keeps_direct_and_duplicate_slots_after_a_missing_back() {
+        let direct = super::upload_tests::closed_list();
+        let direct_ptr: This = (&raw const *direct).cast();
+        let back = super::upload_tests::closed_list();
+        let back_ptr: This = (&raw const *back).cast();
+        let finished = |ptr: This| {
+            let mut list = super::upload_tests::closed_list();
+            list.object = Object::new(&THIN_FUNCTIONS);
+            let recording = job(false);
+            // The fixture owns the list. Publish only the completed pointer,
+            // keeping it out of the recording's recycling pool.
+            recording.back_ptr.store(ptr as usize, Release);
+            recording.done.store(true, Release);
+            list.thin.recording = Some(recording);
+            list
+        };
+        let mut missing = finished(std::ptr::null());
+        let mut translated = finished(back_ptr);
+        let gap: This = (&raw mut *missing).cast_const().cast();
+        let front: This = (&raw mut *translated).cast_const().cast();
+        assert_eq!(
+            submitted(&[gap, direct_ptr, front, gap, std::ptr::null(), front]),
+            [direct_ptr, back_ptr, std::ptr::null(), back_ptr]
+        );
+        assert!(submitted(&[gap]).is_empty());
     }
 
     #[test]
@@ -2302,15 +2126,9 @@ mod scheduler_tests {
                 let waiter = scope.spawn(move || {
                     let mut inner = held(&r.inner);
                     tx.send(()).unwrap();
-                    if whole {
-                        if !r.done() {
-                            r.wait_until_done(inner);
-                        }
-                    } else {
-                        while r.translated.load(Acquire) == 0 {
-                            assert!(r.wait_for_change(inner, false, std::time::Duration::from_secs(5)));
-                            inner = held(&r.inner);
-                        }
+                    while if whole { !r.done() } else { r.translated.load(Acquire) == 0 } {
+                        assert!(r.wait_for_change(inner, whole, std::time::Duration::from_secs(5)));
+                        inner = held(&r.inner);
                     }
                 });
                 rx.recv().unwrap();
@@ -2474,23 +2292,6 @@ mod pool_tests {
         assert!(pool.bytes <= POOL_BYTES);
         while pool.take().is_some() {}
         assert_eq!(pool.bytes, 0);
-    }
-}
-
-#[cfg(test)]
-mod trace_command_tests {
-    use super::{RecordingTrace, command_name};
-
-    #[test]
-    fn records_only_the_slowest_command_and_names_its_opcode() {
-        let mut trace = RecordingTrace::default();
-        trace.command(Some((7, 12, 35)));
-        trace.command(Some((10, 44, 8)));
-        trace.command(Some((41, 61, 46000)));
-        trace.command(None);
-        assert_eq!(trace.longest_command, Some((41, 61, 46000)));
-        assert_eq!(command_name(47), "TABLE");
-        assert_eq!(command_name(9), "DRAW");
     }
 }
 
@@ -2828,32 +2629,5 @@ mod upload_tests {
         // so idle back-lists cannot hoard Bind/upload VRAM.
         assert!(super::BACKS_MOST <= 48);
         assert!(super::BACKS_MOST * 2 <= 96);
-    }
-}
-
-
-#[cfg(test)]
-mod core_placement_tests {
-    use super::{thread_cores_for, ThreadCores};
-
-    #[test]
-    fn translator_core_placement_defaults_to_all_processors() {
-        for value in [None, Some(""), Some("all"), Some("invalid"), Some("0")] {
-            assert_eq!(thread_cores_for(value), ThreadCores::All);
-        }
-    }
-
-    #[test]
-    fn existing_fast_core_values_keep_their_meaning() {
-        for value in [Some("1"), Some("fast"), Some("FAST"), Some("pcores"), Some("PCORES")] {
-            assert_eq!(thread_cores_for(value), ThreadCores::Frame);
-        }
-    }
-
-    #[test]
-    fn background_core_aliases_select_efficiency_processors() {
-        for value in [Some("background"), Some("BACKGROUND"), Some("ecores"), Some("ECORES")] {
-            assert_eq!(thread_cores_for(value), ThreadCores::Background);
-        }
     }
 }

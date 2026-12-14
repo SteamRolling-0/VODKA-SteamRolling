@@ -27,7 +27,6 @@ use crate::object::This;
 use crate::pipeline::host::{HostPipeline, RectMode};
 use crate::shadow::UploadUnavailable;
 use crate::tablefill::Described;
-use crate::shadow::UploadUnavailable;
 
 mod water;
 
@@ -537,108 +536,6 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
             !guard.as_ref().is_some_and(|picks| picks.contains_key(&at)),
             "a destroyed heap's picks must go"
         );
-    }
-}
-
-/// Use precise write tracking automatically when shader analysis proves the
-/// relevant footprint complete. Unknown, replaced, unresolved, dynamic or
-/// otherwise incomplete cases retain their existing conservative fallback.
-/// Set an individual LARP_PRECISE_* variable to 0 to force broad tracking.
-fn precise_table_uav_writes_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let value = std::env::var("LARP_PRECISE_TABLE_UAV_WRITES").ok();
-        let enabled = parse_precise_memory_writes(value.as_deref());
-        tracing::info!(
-            enabled,
-            "perf: precise table UAV write entries (LARP_PRECISE_TABLE_UAV_WRITES, default auto)"
-        );
-        enabled
-    })
-}
-
-fn precise_root_uav_writes_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let value = std::env::var("LARP_PRECISE_ROOT_UAV_WRITES").ok();
-        let enabled = parse_precise_memory_writes(value.as_deref());
-        tracing::info!(
-            enabled,
-            "perf: precise root UAV write slots (LARP_PRECISE_ROOT_UAV_WRITES, default auto)"
-        );
-        enabled
-    })
-}
-
-fn precise_memory_writes_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let value = std::env::var("LARP_PRECISE_MEMORY_WRITES").ok();
-        let enabled = parse_precise_memory_writes(value.as_deref());
-        tracing::info!(
-            enabled,
-            "perf: precise static raw-address write ranges (LARP_PRECISE_MEMORY_WRITES, default auto)"
-        );
-        enabled
-    })
-}
-
-fn parse_precise_memory_writes(value: Option<&str>) -> bool {
-    match value {
-        // Analysis completeness gates each optimisation at the call site, so
-        // absence means automatic use of only the proven-safe cases.
-        None => true,
-        Some(value) => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes"
-        ),
-    }
-}
-
-/// Sorts and coalesces absolute write spans in place.
-fn merge_write_ranges(ranges: &mut Vec<(u64, u64)>) {
-    ranges.sort_unstable_by_key(|range| range.0);
-    let mut merged = 0;
-    for i in 0..ranges.len() {
-        let (start, end) = ranges[i];
-        if start >= end {
-            continue;
-        }
-        if merged > 0 && start <= ranges[merged - 1].1 {
-            ranges[merged - 1].1 = ranges[merged - 1].1.max(end);
-        } else {
-            ranges[merged] = (start, end);
-            merged += 1;
-        }
-    }
-    ranges.truncate(merged);
-}
-
-#[cfg(test)]
-mod exact_write_range_tests {
-    use super::{merge_write_ranges, parse_precise_memory_writes};
-
-    #[test]
-    fn merges_overlapping_and_adjacent_write_spans() {
-        let mut ranges = vec![(30, 40), (10, 20), (18, 25), (25, 28), (80, 90)];
-        merge_write_ranges(&mut ranges);
-        assert_eq!(ranges, vec![(10, 28), (30, 40), (80, 90)]);
-    }
-
-    #[test]
-    fn precise_write_path_requires_explicit_opt_in() {
-        // Complete shader analyses use precise tracking by default.
-        assert!(parse_precise_memory_writes(None));
-        // Each setting remains independently force-disableable for diagnosis.
-        assert!(!parse_precise_memory_writes(Some("0")));
-        assert!(!parse_precise_memory_writes(Some("off")));
-        assert!(!parse_precise_memory_writes(Some("false")));
-        assert!(!parse_precise_memory_writes(Some("no")));
-        assert!(!parse_precise_memory_writes(Some("invalid")));
-        assert!(parse_precise_memory_writes(Some("1")));
-        assert!(parse_precise_memory_writes(Some("on")));
-        assert!(parse_precise_memory_writes(Some("true")));
-        assert!(parse_precise_memory_writes(Some(" YES ")));
     }
 }
 
@@ -1235,8 +1132,6 @@ struct Scratch {
     /// constants.
     addresses: Vec<u64>,
     constants: Vec<u32>,
-    /// [`State::memory_ready`]: merged exact raw-address write spans.
-    write_ranges: Vec<(u64, u64)>,
     /// [`State::set_targets`]: the host's render target views.
     rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
     // Allocate on first use. Each stage can then borrow the rest of State
@@ -1632,13 +1527,12 @@ fn choose_target_chunk(
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, tables, write_ranges } = self;
+        let Scratch { values, made, addresses, constants, rtvs, tables } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
         constants.reuse();
         rtvs.reuse();
-        write_ranges.reuse();
         if let Some(tables) = tables {
             tables.words.reuse();
             tables.starts.reuse();
@@ -1894,8 +1788,6 @@ struct Reads<'a> {
     picks: &'a [u32],
     /// Slots that need a view instead of a byte address. None means every slot.
     slot_bits: Option<&'a [u64]>,
-    /// Exact UAV entries the shader may write; None retains broad fallback.
-    write_bits: Option<&'a [u64]>,
 }
 
 impl Reads<'_> {
@@ -1905,13 +1797,6 @@ impl Reads<'_> {
 
     fn has(&self, k: u32) -> bool {
         self.names(k) || self.picks.binary_search(&k).is_ok()
-    }
-
-    #[inline]
-    fn writes(&self, k: u32) -> Option<bool> {
-        let bits = self.write_bits?;
-        let index = k as usize / 64;
-        Some(bits.get(index).is_some_and(|word| word & (1 << (k % 64)) != 0))
     }
 
     #[inline(always)]
@@ -3283,14 +3168,6 @@ impl<T> Picks<T> {
         self.take(slot);
         if let Some(now) = now {
             self.put(slot, now);
-        }
-    }
-
-    /// A held slot is still live until the pool-return drain resolves it.
-    /// Keep its prior pick; all resolved states use the ordinary update path.
-    fn update_after_heap_mirror(&mut self, slot: u32, held: bool, now: Option<Picked<T>>) {
-        if !held {
-            self.update(slot, now);
         }
     }
 
@@ -4724,8 +4601,6 @@ impl State {
         list: &HostList,
         compute: bool,
         writes: bool,
-        shader: &larp_shader::emit::HostShader,
-        precise_allowed: bool,
     ) -> Option<crate::memory::Ready> {
         let heap = match self.heaps[0] {
             0 => None,
@@ -4733,92 +4608,18 @@ impl State {
         }?;
         let mut addresses = std::mem::take(&mut self.scratch.addresses);
         let mut constants = std::mem::take(&mut self.scratch.constants);
-        let mut write_ranges = std::mem::take(&mut self.scratch.write_ranges);
         addresses.clear();
         constants.clear();
-        write_ranges.clear();
-        let roots = if compute { &self.compute } else { &self.graphics };
-        for root in roots {
+        for root in self.roots_ref(compute) {
             match root {
                 Root::View(address, _) => addresses.push(*address),
                 Root::Constants(values) => constants.extend_from_slice(values),
                 _ => {}
             }
         }
-
-        // Narrow only when every raw-address store is static, has a known
-        // conservative width, and resolves to a bound root descriptor.
-        // Any dynamic, unknown, replaced, or non-root address keeps the broad path.
-        let mut precise = writes
-            && precise_allowed
-            && precise_memory_writes_enabled()
-            && shader.memory_writes_complete;
-        if precise {
-            for write in &shader.memory_writes {
-                let Some(slot) = write.slot else {
-                    precise = false;
-                    break;
-                };
-                if write.dynamic
-                    || write.bytes == 0
-                    || write.offset > i32::MAX as u32
-                {
-                    precise = false;
-                    break;
-                }
-                let Some(Root::View(base, size)) = roots.get(usize::from(slot)) else {
-                    precise = false;
-                    break;
-                };
-                let offset = u64::from(write.offset);
-                let len = u64::from(write.bytes);
-                if *base == 0
-                    || (*size != 0 && offset.checked_add(len).is_none_or(|end| end > *size))
-                {
-                    precise = false;
-                    break;
-                }
-                let Some(start) = base.checked_add(offset) else {
-                    precise = false;
-                    break;
-                };
-                let Some(end) = start.checked_add(len) else {
-                    precise = false;
-                    break;
-                };
-                write_ranges.push((start, end));
-            }
-        }
-        if precise {
-            merge_write_ranges(&mut write_ranges);
-            if !write_ranges.is_empty() {
-                static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                if !REPORTED.swap(true, Ordering::Relaxed) {
-                    let bytes = write_ranges.iter().fold(0u64, |total, (start, end)| {
-                        total.saturating_add(end.saturating_sub(*start))
-                    });
-                    tracing::info!(
-                        ranges = write_ranges.len(),
-                        bytes,
-                        "perf: precise raw-address write ranges active"
-                    );
-                }
-            }
-        } else {
-            write_ranges.clear();
-        }
-        let precise_ranges = precise.then_some(write_ranges.as_slice());
-        let ready = crate::memory::ready(
-            list,
-            heap,
-            &addresses,
-            &constants,
-            writes,
-            precise_ranges,
-        );
+        let ready = crate::memory::ready(list, heap, &addresses, &constants, writes);
         self.scratch.addresses = addresses;
         self.scratch.constants = constants;
-        self.scratch.write_ranges = write_ranges;
         ready
     }
 
@@ -5254,8 +5055,8 @@ impl State {
                 // A shader that stores only through its views declares no copy of title memory
                 // by address written (every one was, each list: GBs a frame compared on the
                 // CPU).
-                let memory_writes = writes && t.stores_by_address;
-                let Some(ready) = self.memory_ready(list, compute, memory_writes, &t.host, !t.replaced) else {
+                let writes = writes && t.stores_by_address;
+                let Some(ready) = self.memory_ready(list, compute, writes) else {
                     self.scratch.made = made;
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
                     return false;
@@ -5641,23 +5442,7 @@ impl State {
                 };
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::clear();
-                let precise_root_writes = precise_root_uav_writes_enabled()
-                    && !t.replaced
-                    && t.host.root_uav_writes_complete;
-                let root_writes =
-                    writes && (!precise_root_writes || t.host.root_uav_writes.contains(&slot));
-                if precise_root_writes {
-                    static REPORTED: std::sync::atomic::AtomicBool =
-                        std::sync::atomic::AtomicBool::new(false);
-                    if !REPORTED.swap(true, Ordering::Relaxed) {
-                        tracing::info!(
-                            total_slots = stage.root_uavs.len(),
-                            written_slots = t.host.root_uav_writes.len(),
-                            "perf: precise root UAV write slots active"
-                        );
-                    }
-                }
-                if !self.root_uav(list, address, param, compute, root_writes) {
+                if !self.root_uav(list, address, param, compute, writes) {
                     return false;
                 }
                 #[cfg(feature = "diagnostics")]
@@ -5975,11 +5760,6 @@ impl State {
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         for (n, &index) in slots.iter().enumerate() {
-            // An in-flight list may still pick this buffer view by its old
-            // index. Keep the prior pick until slotfree returns the slot.
-            if host.buffer_slot_held(index) {
-                continue;
-            }
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -8452,35 +8232,11 @@ impl State {
                 }
                 &selected[..]
             };
-            let write_bits = if precise_table_uav_writes_enabled() {
-                table_plan.write_bits.as_deref()
-            } else {
-                None
-            };
-            if write_bits.is_some()
-                && table_plan.used.iter().any(|u| u.kind == ResourceType::Uav)
-            {
-                static REPORTED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !REPORTED.swap(true, Ordering::Relaxed) {
-                    let written_entries = write_bits
-                        .into_iter()
-                        .flatten()
-                        .map(|word| word.count_ones() as u64)
-                        .sum::<u64>();
-                    tracing::info!(
-                        slot,
-                        written_entries,
-                        "perf: precise table UAV write entries active"
-                    );
-                }
-            }
             let reads = Reads {
                 named: &table_plan.named,
                 bits: &table_plan.named_bits,
                 picks,
                 slot_bits: (!table_plan.every_slot).then_some(table_plan.slot_bits.as_slice()),
-                write_bits,
             };
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // Expanded zero-copy standing-table fast path: ~95%+ of binds reuse a
@@ -9013,7 +8769,7 @@ impl State {
                         }
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
-                    None => self.list_entry(list, title, host, heap_key, staged_here, entry_kind(e), reads.has(k), reads.writes(k), kept, decoded)?,
+                    None => self.list_entry(list, title, host, heap_key, staged_here, entry_kind(e), reads.has(k), kept, decoded)?,
                 };
                 changed |= built.write_entry(i, layout, record, &entry);
                 built.note_owed(k, entry.owed, entry.lasts, &mut lasts_mask);
@@ -9203,7 +8959,7 @@ impl State {
             bytes_word(list, host, handle)
         } else {
             let decoded = title.and_then(|_| crate::descriptor::record_from_words(crate::descriptor::record_words(handle)));
-            self.list_entry(list, title, host, heap_key, staged_here, entry_kind(old), false, None, None, decoded)
+            self.list_entry(list, title, host, heap_key, staged_here, entry_kind(old), false, None, decoded)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -9461,7 +9217,6 @@ impl State {
         staged_here: bool,
         kind: ResourceType,
         read: bool,
-        writes: Option<bool>,
         kept: Option<(Own, u32)>,
         decoded: Option<DecodedRecord>,
     ) -> Option<Entry> {
@@ -11057,8 +10812,7 @@ fn readable(
         // Shaders' writes through it stay in the buffer, with nothing to
         // declare: the fed heap. Through any other copy they are declared at
         // every use.
-        let gpu_writes = writes.unwrap_or_else(|| STORES.get());
-        let declared = kind == ResourceType::Uav && gpu_writes && !shadow.writes_stay();
+        let declared = kind == ResourceType::Uav && !shadow.writes_stay();
         if shadow.only_held() {
             let _first = shadow.owned_use(list, address, len, Ask::sized(who, len));
             steady = match (shadow.uploaded(), declared) {
@@ -11086,11 +10840,11 @@ fn readable(
         #[cfg(feature = "diagnostics")]
         drawstat::add(drawstat::UNORDERED_DECLARED, u64::from(declared));
         if kind == ResourceType::Uav {
-            // A shader that cannot store to this view leaves its range as
+            // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
-            if gpu_writes {
+            if STORES.get() {
                 shadow.gpu_writes(list, address, len);
-            } else if writes.is_none() {
+            } else {
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
@@ -11510,7 +11264,7 @@ mod tests {
             entries: vec![2 | (crate::tablefill::UAV << crate::tablefill::CLASS_SHIFT), 0, 3],
             ..Default::default()
         };
-        let reads = Reads { named: &[], bits: &[], picks: &[], slot_bits: None, write_bits: None };
+        let reads = Reads { named: &[], bits: &[], picks: &[], slot_bits: None };
         let mut snapshot = TableSnapshot::default();
         let capture = |snapshot: &mut TableSnapshot, table: &[[u64; 4]]| {
             snapshot.capture(&built, true, 0, reads, &[8, 24], |k| {
@@ -11545,7 +11299,7 @@ mod tests {
         built.owe();
         let mut named = vec![None; 66];
         named[65] = Some(ResourceType::Srv);
-        let reads = Reads { named: &named, bits: &[0, 2], picks: &[1, 3, 7, 65, 100], slot_bits: None, write_bits: None };
+        let reads = Reads { named: &named, bits: &[0, 2], picks: &[1, 3, 7, 65, 100], slot_bits: None };
         let mut snapshot = TableSnapshot::default();
         snapshot.capture(&built, true, 0, reads, &[8], |_| [42; 4]);
         let mut visited = Vec::new();
@@ -11584,7 +11338,7 @@ mod tests {
         for k in [1, 2, 3] {
             named[k] = Some(ResourceType::Srv);
         }
-        let reads = Reads { named: &named, bits: &[0b1110], picks: &[2, 64, 65, 66], slot_bits: Some(&[4, 2]), write_bits: None };
+        let reads = Reads { named: &named, bits: &[0b1110], picks: &[2, 64, 65, 66], slot_bits: Some(&[4, 2]) };
         let mut snapshot = TableSnapshot::default();
         let mut visit = |reads, dirty| {
             let mut visited = Vec::new();
@@ -11712,7 +11466,7 @@ mod tests {
     fn standing_byte_views_respect_slot_and_read_masks() {
         let mut named = [None; 64];
         named[63] = Some(ResourceType::Srv);
-        let reads = Reads { named: &named, bits: &[1 << 63], picks: &[64], slot_bits: None, write_bits: None };
+        let reads = Reads { named: &named, bits: &[1 << 63], picks: &[64], slot_bits: None };
         assert!(!reads.needs_byte_views(&[]));
         assert!(reads.needs_byte_views(&[127]));
         assert!(!Reads { slot_bits: Some(&[]), ..reads }.needs_byte_views(&[63, 64]));
@@ -12287,29 +12041,6 @@ mod picks_tests {
             }
         }
         by_id.into_iter().map(|(id, (f, t))| (id, f, t)).collect()
-    }
-
-    #[test]
-    fn held_heap_slot_keeps_its_previous_pick_until_the_return_is_resolved() {
-        let mut picks = Picks::<u32>::default();
-        picks.update(
-            4,
-            Some(Picked {
-                copy: Some((Arc::new(7), 100, 200)),
-                watch: (100, 200),
-                entry: Some(9),
-            }),
-        );
-
-        picks.update_after_heap_mirror(4, true, None);
-        assert_eq!(picks.slots.len(), 1);
-        assert_eq!(picks.views, 1);
-        assert_eq!(snap_sorted(&mut picks), vec![(7, 100, 200)]);
-
-        picks.update_after_heap_mirror(4, false, None);
-        assert!(picks.slots.is_empty());
-        assert_eq!(picks.views, 0);
-        assert!(snap_sorted(&mut picks).is_empty());
     }
 
     #[test]

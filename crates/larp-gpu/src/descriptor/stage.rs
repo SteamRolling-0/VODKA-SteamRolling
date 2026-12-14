@@ -2283,7 +2283,7 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let made = super::host::make_resolved(&view, cpu(heap, slot), Some(range));
+        let made = super::host::make_resolved(&view, target(heap, slot), Some(range));
         let Some((resource, shift, resolved)) = staged_upload(slot, made, |slot| self.slots.push(slot))? else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
@@ -2909,6 +2909,90 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn striped_sweep_visits_each_page_shard_and_thread_set_once_per_cycle() {
+        let swept = AtomicU64::new(0);
+        for cycle in 0..3 {
+            let mut pages = [0; PAGES];
+            let mut shards = [0; SHARDS];
+            let mut sets = 0;
+            for n in 1..=SWEEP_FRAMES {
+                let frame = cycle * SWEEP_FRAMES + n;
+                let sweep = Sweep::claim(&swept, frame, true).unwrap();
+                assert!(Sweep::claim(&swept, frame, true).is_none());
+                for counts in [&mut pages[..], &mut shards[..]] {
+                    for (i, count) in counts.iter_mut().enumerate() {
+                        *count += usize::from(sweep.visits(i));
+                    }
+                }
+                sets += usize::from(sweep.visits(0));
+            }
+            assert_eq!(pages, [1; PAGES]);
+            assert_eq!(shards, [1; SHARDS]);
+            assert_eq!(sets, 1);
+        }
+    }
+
+    #[test]
+    fn striped_churn_bounds_retention_and_a_full_sweep_releases_all_idle_views() {
+        let swept = AtomicU64::new(0);
+        let mut shards: [Map<Arc<u64>>; SHARDS] = std::array::from_fn(|_| Map::default());
+        for frame in 1..=100 {
+            let sweep = Sweep::claim(&swept, frame, true).unwrap();
+            let now = frame + 1;
+            for (i, shard) in shards.iter_mut().enumerate() {
+                shard.insert(frame, Arc::new(now));
+                if sweep.visits(i) {
+                    drop(take_idle(shard, now, |used| **used));
+                }
+                assert!(shard.contains_key(&frame));
+                assert!(shard.len() as u64 <= IDLE_FRAMES + SWEEP_FRAMES);
+            }
+        }
+        let last = Arc::downgrade(&shards[0][&100]);
+        let full = Sweep::claim(&swept, 200, true).unwrap();
+        let mut ended = Vec::new();
+        for (i, shard) in shards.iter_mut().enumerate() {
+            if full.visits(i) {
+                ended.extend(take_idle(shard, 201, |used| **used));
+            }
+            assert!(shard.is_empty());
+        }
+        assert!(last.upgrade().is_some());
+        drop(ended);
+        assert!(last.upgrade().is_none());
+    }
+
+    #[test]
+    fn skipped_frames_catch_up_across_wrap_and_long_gaps_sweep_everything() {
+        let swept = AtomicU64::new(3);
+        let sweep = Sweep::claim(&swept, 5, true).unwrap();
+        assert!(sweep.visits(0) && sweep.visits(1));
+        assert!(!sweep.visits(2) && !sweep.visits(3));
+        assert!(Sweep::claim(&swept, 4, true).is_none());
+        let sweep = Sweep::claim(&swept, 7, true).unwrap();
+        assert!(!sweep.visits(0) && !sweep.visits(1));
+        assert!(sweep.visits(2) && sweep.visits(3));
+        let full = Sweep::claim(&swept, 1000, true).unwrap();
+        assert!((0..PAGES).all(|i| full.visits(i)));
+        assert!(Sweep::claim(&swept, 1000, true).is_none());
+    }
+
+    #[test]
+    fn control_sweeps_all_at_once_and_only_one_submitter_claims_the_frame() {
+        let swept = AtomicU64::new(0);
+        assert!(Sweep::claim(&swept, SWEEP_FRAMES - 1, false).is_none());
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| Sweep::claim(&swept, SWEEP_FRAMES, false)))
+                .collect();
+            let mut winners = threads.into_iter().filter_map(|t| t.join().unwrap());
+            let full = winners.next().unwrap();
+            assert!((0..PAGES).all(|i| full.visits(i)));
+            assert!(winners.next().is_none());
+        });
+    }
 
     #[test]
     fn unavailable_upload_returns_only_the_unpublished_slot_for_retry() {
