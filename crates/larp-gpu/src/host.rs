@@ -8824,7 +8824,7 @@ impl Host {
         // A texture with no host copy has no work to record.
         let mut seen = FastSet::default();
         let mut textures =
-            smallvec::SmallVec::<[(&crate::texevents::Hosted, ID3D12Resource); 8]>::new();
+            smallvec::SmallVec::<[(&crate::texevents::Hosted, &ID3D12Resource); 8]>::new();
         for hosted in drained.uploads.iter().map(|upload| &*upload.hosted) {
             if seen.insert(std::ptr::from_ref(hosted) as usize)
                 && let Some(texture) = hosted.texture(crate::texevents::Maker::Drain)
