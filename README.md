@@ -217,6 +217,8 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU copies when free system memory drops below 768 MiB. Off by default. Host copies may take more memory and run slower. |
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
+| `LARP_REFUSAL_PARK=1` | Restore timed parking after more than 16 consecutive streamed-pool allocation refusals. The default is to yield the core instead, avoiding a Windows timer-tick stall on the title's frame thread. Runtime-only; does not change caches. |
+| `LARP_OPT_RECORD_PRIORITY=1` | Opt-in, Windows only: raise title command-list recording threads to `THREAD_PRIORITY_HIGHEST`; unset/off leaves title priorities unchanged. Use `ab` for alternating frame-rate-log A/B segments. Per-thread changes take effect at its next list reset, so segments are not perfectly clean. Leave off unless matched measurements show a gain. |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
 | `LARP_LAZY_PIPELINES=1` | Skip replay of the full pipeline list. Compute, bake, cull and previously used graphics pipelines still load at startup. Leave Lazy Pipeline Compilation off for the smoothest first visit to a scene. |
 | `LARP_PIPELINE_BANNER=startup` | Show compilation progress only during startup. The launcher's hide option still takes precedence. |
