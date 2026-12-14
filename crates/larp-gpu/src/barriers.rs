@@ -392,6 +392,7 @@ pub(crate) fn bracket_into(
     there: &mut impl Extend<Texture>,
     back: &mut impl Extend<Texture>,
 ) {
+    #[cfg(feature = "diagnostics")]
     let mut added = 0u64;
     for (sub, layout) in texture.layouts() {
         if holds(layout, access) {
@@ -400,7 +401,8 @@ pub(crate) fn bracket_into(
         let [to, from] = around(&texture.texture, sub, layout, access);
         there.extend([to]);
         back.extend([from]);
-        added += 1;
+        #[cfg(feature = "diagnostics")]
+        { added += 1; }
     }
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, added);
