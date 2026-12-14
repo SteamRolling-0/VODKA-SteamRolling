@@ -425,6 +425,22 @@ fn save_choice(
     Ok(())
 }
 
+/// Offline translation needs the same screen effects as gameplay before
+/// the first cache lookup. Do not create settings, initialize the F10 menu,
+/// or apply unrelated options when preparing shaders.
+pub fn prepare_screen_effects(path: &Path) {
+    let text = read_settings(path).unwrap_or_else(|e| {
+        tracing::warn!(error = ?e.kind(), "settings: could not read the screen effects for shader preparation, using defaults");
+        None
+    });
+    let file = file::File::parse(text.as_deref().unwrap_or_default());
+    for o in options(path, &file) {
+        if matches!(o.def.target, Target::ScreenEffect(_)) {
+            ours(o.def.target, o.written());
+        }
+    }
+}
+
 /// Reads the settings file at `path`, writing it with its defaults first
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
