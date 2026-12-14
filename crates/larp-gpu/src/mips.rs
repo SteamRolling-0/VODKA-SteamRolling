@@ -2428,31 +2428,7 @@ pub(crate) fn kept_bytes() -> u64 {
 /// heaps), and the D3D12 spec forbids `SetResidencyPriority` on placed resources
 /// (triggers `DXGI_ERROR_INVALID_CALL` 0x887A0001 when VRAM crosses threshold).
 pub(crate) fn submission() {
-    maintenance::submit(crate::frame::current());
-}
-
-mod maintenance;
-
-/// Never queue the submission behind a storage worker just to trim the
-/// cache (the contention described in MrHumanRebel's VODKA #947). A split
-/// submission can retry this frame. Store::release still enforces the cap
-/// on every insertion, and taking the required upload ops is independent.
-fn try_trim(mips: &Mutex<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
-    if last.load(Relaxed) == frame {
-        return false;
-    }
-    let mut guard = match mips.try_lock() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return false,
-    };
-    if last.swap(frame, Relaxed) == frame {
-        return false;
-    }
-    if let Some(m) = guard.as_mut() {
-        m.store.trim();
-    }
-    true
+    check_compaction();
 }
 
 // ---------------------------------------------------------------------------
@@ -2599,7 +2575,7 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         let key = Arc::as_ptr(hosted);
         let movable = r.changes.is_empty()
             && hosted.settled()
-            && r.loaded.as_ref().is_none_or(|l| l.objects == 0 && l.unsent.is_none() && l.sent);
+            && r.loaded.as_ref().is_none_or(|l| l.objects == 0 && l.landing.is_none() && l.readback.on_card(hosted));
         if !movable {
             blocked.insert(key);
             continue;
