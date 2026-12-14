@@ -68,6 +68,21 @@ static ENQUEUE: Mutex<()> = Mutex::new(());
 /// without the lock.
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
+/// COM references pruned from the paging queue are released after PAGING is
+/// unlocked. Reuse the short-lived retirement list on each calling thread.
+const RETIRED_SCRATCH_LIMIT: usize = 256;
+thread_local! {
+    static RETIRED_SCRATCH: std::cell::RefCell<Vec<ID3D12Resource>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn reset_retired<T>(retired: &mut Vec<T>) {
+    retired.clear();
+    if retired.capacity() > RETIRED_SCRATCH_LIMIT {
+        *retired = Vec::new();
+    }
+}
+
 /// Textures made resident asynchronously, enqueues refused, CPU waits in
 /// [`settle`], queue waits put by [`gate`].
 static ASYNC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -189,41 +204,47 @@ fn gate(queue: &ID3D12CommandQueue) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut retired = Vec::new(); // Release COM references outside the paging lock.
-    let key = queue.as_raw() as usize;
-    let mut fallback = None;
-    let mut p = paging();
-    let Some(fence) = p.fence.clone() else { return };
-    prune(&mut p, &fence, &mut retired);
-    let last = p.waited.iter().find(|(queue_key, _)| *queue_key == key).map_or(0, |(_, value)| *value);
-    // Fence values are appended in increasing order, so the back is newest.
-    if let Some(value) = next_queue_wait(last, p.pending.back().map(|entry| entry.value)) {
-        // One wait for the newest value covers every earlier enqueue on
-        // this ordered paging fence, including all textures in this batch.
-        // SAFETY: our queue and the shared fence of our device.
-        match unsafe { queue.Wait(&fence, value) } {
-            Ok(()) => {
-                if let Some(index) = p.waited.iter().position(|(queue_key, _)| *queue_key == key) {
-                    p.waited[index].1 = value;
-                } else {
-                    p.waited.push((key, value));
+    RETIRED_SCRATCH.with(|cell| {
+        let mut retired = cell.borrow_mut();
+        reset_retired(&mut retired);
+        let key = queue.as_raw() as usize;
+        let mut fallback = None;
+        let mut p = paging();
+        let Some(fence) = p.fence.clone() else { return };
+        prune(&mut p, &fence, &mut retired);
+        let last = p.waited.iter().find(|(queue_key, _)| *queue_key == key).map_or(0, |(_, value)| *value);
+        // Fence values are appended in increasing order, so the back is newest.
+        if let Some(value) = next_queue_wait(last, p.pending.back().map(|entry| entry.value)) {
+            // One wait for the newest value covers every earlier enqueue on
+            // this ordered paging fence, including all textures in this batch.
+            // SAFETY: our queue and the shared fence of our device.
+            match unsafe { queue.Wait(&fence, value) } {
+                Ok(()) => {
+                    if let Some(index) = p.waited.iter().position(|(queue_key, _)| *queue_key == key) {
+                        p.waited[index].1 = value;
+                    } else {
+                        p.waited.push((key, value));
+                    }
+                    ASYNC_COUNTS[3].fetch_add(1, Ordering::Relaxed);
                 }
-                ASYNC_COUNTS[3].fetch_add(1, Ordering::Relaxed);
-            }
-            Err(err) => {
-                // Never submit a reference to memory that is still being paged in.
-                fallback = Some((fence.clone(), value));
-                static SAID: AtomicBool = AtomicBool::new(false);
-                if !SAID.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(error = %err, "residency: a queue could not be told to wait for a texture's residency (said once)");
+                Err(err) => {
+                    // Never submit a reference to memory that is still being paged in.
+                    fallback = Some((fence.clone(), value));
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(error = %err, "residency: a queue could not be told to wait for a texture's residency (said once)");
+                    }
                 }
             }
         }
-    }
-    drop(p);
-    if let Some((fence, value)) = fallback {
-        wait_for(&fence, value);
-    }
+        drop(p);
+        if let Some((fence, value)) = fallback {
+            wait_for(&fence, value);
+        }
+        // Releasing COM references here, after PAGING is unlocked, preserves
+        // the previous lock/lifetime order while retaining normal capacity.
+        reset_retired(&mut retired);
+    });
 }
 
 #[cfg(test)]
@@ -269,6 +290,21 @@ mod tests {
         retire_completed(&mut pending, u64::MAX, |key, value, resource| retired.push((key, value, resource)));
         assert!(retired.is_empty());
     }
+
+    #[test]
+    fn retired_scratch_reuses_normal_capacity_and_bounds_large_bursts() {
+        let mut retired = Vec::with_capacity(32);
+        retired.push(1u8);
+        super::reset_retired(&mut retired);
+        assert!(retired.is_empty());
+        assert!(retired.capacity() >= 32);
+
+        let mut oversized = Vec::with_capacity(super::RETIRED_SCRATCH_LIMIT + 1);
+        oversized.push(1u8);
+        super::reset_retired(&mut oversized);
+        assert!(oversized.is_empty());
+        assert_eq!(oversized.capacity(), 0);
+    }
 }
 
 /// Before a view of `resource` is written where a list already sent may
@@ -278,19 +314,23 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut retired = Vec::new();
-    let key = resource.as_raw() as usize;
-    let wait = {
-        let mut p = paging();
-        let Some(fence) = p.fence.clone() else { return };
-        prune(&mut p, &fence, &mut retired);
-        p.by_resource.get(&key).copied().map(|value| (fence, value))
-    };
-    if let Some((fence, value)) = wait {
-        ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
-        let _zone = larp_tracy::zone!("residency: a view waits for its texture");
-        wait_for(&fence, value);
-    }
+    RETIRED_SCRATCH.with(|cell| {
+        let mut retired = cell.borrow_mut();
+        reset_retired(&mut retired);
+        let key = resource.as_raw() as usize;
+        let wait = {
+            let mut p = paging();
+            let Some(fence) = p.fence.clone() else { return };
+            prune(&mut p, &fence, &mut retired);
+            p.by_resource.get(&key).copied().map(|value| (fence, value))
+        };
+        if let Some((fence, value)) = wait {
+            ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+            let _zone = larp_tracy::zone!("residency: a view waits for its texture");
+            wait_for(&fence, value);
+        }
+        reset_retired(&mut retired);
+    });
 }
 
 fn wait_for(fence: &ID3D12Fence, value: u64) {
