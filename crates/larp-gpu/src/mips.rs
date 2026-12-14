@@ -3486,7 +3486,9 @@ const EARLY_PANICKED: usize = 51;
 const DEFERRED: usize = 52;
 const FALLBACK: usize = 53;
 const LANDING_US: usize = 54;
-const COUNTS: usize = 55;
+const GPU_DETILE_GROUPS: usize = 55;
+const GPU_DETILE_DISPATCHES: usize = 56;
+const COUNTS: usize = 57;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -3496,6 +3498,14 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = (i, n, &FRAME);
+}
+
+/// One grouped GPU detile operation and the number of mip dispatches it contains.
+/// Compiled only for diagnostics so release recording has no counter overhead.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn gpu_detile_group(dispatches: u64) {
+    add(GPU_DETILE_GROUPS, 1);
+    add(GPU_DETILE_DISPATCHES, dispatches);
 }
 
 /// The drain made `n` slots showing a handle again (`Host::texture_send`).
@@ -3538,6 +3548,14 @@ pub(crate) fn line(frames: f64) {
                 c[SLOTS_REMADE],
                 c[OBJECTS_ASKED],
             );
+            if c[GPU_DETILE_GROUPS] > 0.0 {
+                tracing::debug!(
+                    "GPU mip detile per frame: batches {:.2}, dispatches {:.2}, coalesced dispatches {:.2}",
+                    c[GPU_DETILE_GROUPS],
+                    c[GPU_DETILE_DISPATCHES],
+                    (c[GPU_DETILE_DISPATCHES] - c[GPU_DETILE_GROUPS]).max(0.0),
+                );
+            }
             let images = c[IMAGES_CARD].max(f64::MIN_POSITIVE);
             tracing::debug!(
                 "loaded handles per frame: handed out {:.2}, released {:.2} ({:.2} named by nothing when made); detiled {:.2} MB ({:.2} queued, {:.2} inline, {:.3} ms waiting); {:.2} MB staged; resource objects made at a handle {:.2}; level images from upload memory {:.2}, read back from the card {:.2} (waited {:.3} ms each); pages given up {:.3} MB (discarded {:.3}, reset {:.3}); texture bytes on shared pages {:.3} MB; textures outside the arena {:.2} ({:.3} MB); noted textures not taken (released, or outside the place's chunks) {:.2}",
