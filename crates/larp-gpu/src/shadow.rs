@@ -5399,12 +5399,12 @@ pub(crate) fn in_null_page(address: u64) -> bool {
 /// A failed resource make is retried on a later frame, rather than
 /// being cached as a permanent process-wide failure. Two successful asks
 /// racing may both make; OnceLock retains one and drops the unused resource.
-fn kept_once<T>(
-    cell: &std::sync::OnceLock<T>,
+fn kept_once<'a, T>(
+    cell: &'a std::sync::OnceLock<T>,
     failed: &std::sync::atomic::AtomicU64,
     frame: u64,
     make: impl FnOnce() -> Option<T>,
-) -> Option<&T> {
+) -> Option<&'a T> {
     use std::sync::atomic::Ordering::Relaxed;
     if let Some(kept) = cell.get() {
         return Some(kept);
