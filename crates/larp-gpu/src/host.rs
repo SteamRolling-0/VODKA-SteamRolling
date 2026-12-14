@@ -8823,11 +8823,15 @@ impl Host {
         // Each texture moves once to the copy state and once out of it.
         // A texture with no host copy has no work to record.
         let mut seen = FastSet::default();
-        let textures: Vec<_> = drained.uploads.iter()
-            .map(|u| &*u.hosted)
-            .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
-            .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
-            .collect();
+        let mut textures =
+            smallvec::SmallVec::<[(&crate::texevents::Hosted, ID3D12Resource); 8]>::new();
+        for hosted in drained.uploads.iter().map(|upload| &*upload.hosted) {
+            if seen.insert(std::ptr::from_ref(hosted) as usize)
+                && let Some(texture) = hosted.texture(crate::texevents::Maker::Drain)
+            {
+                textures.push((hosted, texture));
+            }
+        }
         if !textures.is_empty() {
             // These textures may be named by views in heaps, which are
             // not tracked per flight.
@@ -8838,13 +8842,16 @@ impl Host {
             };
             let ahead = coalesce.is_none();
             crate::cardzones::layer(&list, ahead, "layer: texture uploads");
-            let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
-                .iter()
-                .filter(|(h, _)| h.ready())
-                .map(|(_, texture)| transition(texture, read, D3D12_RESOURCE_STATE_COPY_DEST))
-                .collect();
-            let to_read: Vec<D3D12_RESOURCE_BARRIER> =
-                textures.iter().map(|(_, texture)| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read)).collect();
+            let mut to_copy =
+                smallvec::SmallVec::<[D3D12_RESOURCE_BARRIER; 8]>::new();
+            let mut to_read =
+                smallvec::SmallVec::<[D3D12_RESOURCE_BARRIER; 8]>::new();
+            for (hosted, texture) in &textures {
+                if hosted.ready() {
+                    to_copy.push(transition(texture, read, D3D12_RESOURCE_STATE_COPY_DEST));
+                }
+                to_read.push(transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read));
+            }
             // SAFETY: the list's last submission finished; live textures and
             // upload buffers (retired below, held by the drain until then),
             // footprints inside them.
