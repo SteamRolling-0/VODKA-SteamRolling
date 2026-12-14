@@ -4245,7 +4245,7 @@ impl Shadow {
             // Do not let an unusually large view permanently pin scratch
             // storage on a long-lived worker thread.
             if clipped.capacity() > 8192 {
-                *clipped = Vec::new();
+                *clipped = InlineRanges::new();
             }
             if busy.capacity() > 8192 {
                 *busy = Vec::new();
