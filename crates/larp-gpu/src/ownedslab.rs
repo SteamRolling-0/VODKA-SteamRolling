@@ -203,6 +203,7 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     place_outside_lock(size, &SLABS, &SLABS_READY, || make(false))
 }
 
+#[cfg(test)]
 fn place_owned<H: Clone>(
     slabs: &Mutex<Slabs<H>>,
     size: u64,

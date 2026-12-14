@@ -4617,7 +4617,7 @@ impl State {
                 _ => {}
             }
         }
-        let ready = crate::memory::ready(list, heap, &addresses, &constants, writes);
+        let ready = crate::memory::ready(list, heap, &addresses, &constants, writes, None);
         self.scratch.addresses = addresses;
         self.scratch.constants = constants;
         ready

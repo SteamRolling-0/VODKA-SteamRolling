@@ -76,12 +76,15 @@ struct FrameClock {
     timer: Option<Clock>,
     configured_fps: Option<u32>,
     live: Option<(Duration, u64)>,
+    /// Last origin sample used by the opt-in adaptive mip-limit scaler.
+    mip_sample: Option<mip_limits::Sample>,
 }
 
 static CLOCK: Mutex<FrameClock> = Mutex::new(FrameClock {
     timer: None,
     configured_fps: None,
     live: None,
+    mip_sample: None,
 });
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
