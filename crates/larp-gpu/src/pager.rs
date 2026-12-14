@@ -982,21 +982,28 @@ impl<const N: usize> FreeSignal<N> {
         epoch: u64,
         backoff: Duration,
         on_enter_wait: impl FnOnce(),
-    ) {
+    ) -> WaitEnd {
         let guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
         let waiter = WaiterGuard::enter(&self.waiters[idx]);
         if self.generations[idx].load(Ordering::SeqCst) == epoch {
             on_enter_wait();
-            let (guard, _) = self
+            let (guard, timed_out) = self
                 .wait
                 .1
                 .wait_timeout_while(guard, backoff, |_| self.generations[idx].load(Ordering::Acquire) == epoch)
                 .unwrap_or_else(|e| e.into_inner());
             drop(waiter);
             drop(guard);
+            if timed_out.timed_out() {
+                WaitEnd::Timeout
+            } else {
+                debug_assert_ne!(self.generations[idx].load(Ordering::Acquire), epoch);
+                WaitEnd::Freed
+            }
         } else {
             drop(waiter);
             drop(guard);
+            WaitEnd::Freed
         }
     }
 }
@@ -1044,7 +1051,7 @@ impl RefusalKind {
         }
     }
 
-    fn wait_timeout_with_hook(self, epoch: u64, backoff: Duration, on_enter_wait: impl FnOnce()) {
+    fn wait_timeout_with_hook(self, epoch: u64, backoff: Duration, on_enter_wait: impl FnOnce()) -> WaitEnd {
         match self {
             Self::Budget => BUDGET_FREE.wait_timeout_with_hook(0, epoch, backoff, on_enter_wait),
             Self::CpuSlots(n) => {
@@ -1055,6 +1062,13 @@ impl RefusalKind {
             }
         }
     }
+}
+
+/// Why a streamed-pool wait ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WaitEnd {
+    Freed,
+    Timeout,
 }
 
 const REFUSAL_SPIN_THRESHOLD: u32 = 16;
@@ -1110,15 +1124,28 @@ impl Drop for WaiterGuard<'_> {
 }
 
 /// Throttles tight title streaming spin-loops that hammer [`alloc_map`] after
-/// the pool budget or arena room is exhausted. Must be called AFTER dropping
-/// [`Locked`] and [`state()`].
-fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait: impl FnOnce()) {
+/// the pool budget or arena room is exhausted (`g_xmem_pager_lock` contention
+/// and core burn). Must be called AFTER dropping [`Locked`] and [`state()`].
+/// Wakes immediately when [`free_map`] advances the matching signal.
+fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait: impl FnOnce()) -> WaitEnd {
     if backoff.is_zero() {
-        return;
+        // No wait was taken, so nothing could have been freed for it.
+        return WaitEnd::Timeout;
     }
     let epoch = kind.epoch();
+    if !note_refusal(kind, epoch) {
+        // Still in the fast burst: nothing was waited for, so nothing was
+        // freed for it.
+        return WaitEnd::Timeout;
+    }
+    kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait)
+}
+
+/// Counts one refusal of `kind` against this thread's streak at `epoch`,
+/// true once the streak is past [`REFUSAL_SPIN_THRESHOLD`].
+fn note_refusal(kind: RefusalKind, epoch: u64) -> bool {
     let idx = kind.spin_index();
-    let should_wait = REFUSAL_SPIN.with(|cell| {
+    let past_threshold = REFUSAL_SPIN.with(|cell| {
         let mut spins = cell.borrow_mut();
         let spin = &mut spins[idx];
         if spin.streak == 0 || spin.epoch != epoch {
@@ -1131,18 +1158,45 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
         }
     });
     REFUSAL_SPIN_ACTIVE.set(true);
-    if !should_wait {
-        return;
-    }
-    kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
+    past_threshold
 }
 
-fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
-    backoff_refusal_with_hook(kind, backoff, || {});
+/// [`backoff_refusal_with_hook`] without the hook, reporting how the wait ended.
+fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) -> WaitEnd {
+    backoff_refusal_with_hook(kind, backoff, || {})
 }
 
+/// `LARP_REFUSAL_PARK=1` (or `on`, `true`, `yes`): the in-game refusal path
+/// parks past the burst as it did before, for hosts where the yield's core
+/// use shows. Read once.
+fn refusal_park() -> bool {
+    static PARK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PARK.get_or_init(|| {
+        std::env::var("LARP_REFUSAL_PARK").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
+
+/// The in-game refusal path: past the burst, give the core away
+/// ([`std::thread::yield_now`]) instead of parking, unless
+/// [`refusal_park`] asks for the park.
+///
+/// A timed park is rounded up to the OS timer tick, about 15.6 ms on Windows
+/// at the default resolution, not [`REFUSAL_BACKOFF`]. When the title's own
+/// frame thread waits on a texture while the pool is full, every refusal then
+/// costs a tick: a few hundred of them froze play for 0.5-4 s at a time in a
+/// matched LarpBench run (11 freezes over 0.5 s on one route, against none on
+/// v1.3.1 and none with the park off). A yield returns at once when nothing
+/// else is ready to run, and hands the core to the threads that free memory
+/// when something is, so the threshold still eases the core and the lock
+/// without the title's thread ever sleeping out a timer tick.
 fn backoff_refusal(kind: RefusalKind) {
-    backoff_refusal_with(kind, REFUSAL_BACKOFF);
+    if refusal_park() {
+        backoff_refusal_with(kind, REFUSAL_BACKOFF);
+    } else if note_refusal(kind, kind.epoch()) {
+        std::thread::yield_now();
+    }
 }
 
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
