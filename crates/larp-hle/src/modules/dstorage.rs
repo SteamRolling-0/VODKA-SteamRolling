@@ -2300,7 +2300,17 @@ mod queue_tests {
         };
 
         let (result, out) = run("bc4", 4, &BC4);
-        assert!(matches!(result, Ok(Served::Decoded)));
+        assert!(
+            matches!(result, Ok(Served::Decoded)),
+            "BC4 file request failed: {}",
+            match result {
+                Ok(Served::Plain) => "unexpected plain read".to_owned(),
+                Ok(Served::Stored) => "unexpected stored result".to_owned(),
+                Ok(Served::Failed) => "unexpected failed result".to_owned(),
+                Ok(Served::Decoded) => "decoded".to_owned(),
+                Err(hr) => format!("HRESULT {hr:#010x}"),
+            }
+        );
         assert_eq!(out, [0x80, 0x80, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24]);
         let (result, out) = run("bc1", 1, &BC1);
         assert!(matches!(result, Ok(Served::Decoded)));
