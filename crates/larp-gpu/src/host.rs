@@ -9326,7 +9326,7 @@ impl Host {
             retire(hold);
         }
         drop(seen);
-        drop(ops);
+        crate::mips::recycle(ops);
         drop(shows);
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
