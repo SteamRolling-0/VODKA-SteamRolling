@@ -1359,13 +1359,26 @@ fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
 /// The counters of the reservation `at` lies in, and where the next border
 /// of any reservation above `at` is.
 fn counters(regions: &[Region], at: usize) -> (&[AtomicU64; COUNTS], usize) {
-    let border = regions
-        .iter()
-        .flat_map(|r| [r.base, r.base + r.len])
-        .filter(|&b| b > at)
-        .min()
-        .unwrap_or(usize::MAX);
-    (smallest(regions, at).map_or(&OUTSIDE, |r| &r.counts), border)
+    // One pass finds both the next reservation boundary and the smallest
+    // reservation holding this address. These lookups share the same table.
+    let mut border = usize::MAX;
+    let mut holder: Option<&Region> = None;
+    for region in regions {
+        let end = region.base + region.len;
+        if region.base > at {
+            border = border.min(region.base);
+        }
+        if end > at {
+            border = border.min(end);
+        }
+        if region.base <= at
+            && at - region.base < region.len
+            && holder.map_or(true, |current| region.len < current.len)
+        {
+            holder = Some(region);
+        }
+    }
+    (holder.map_or(&OUTSIDE, |region| &region.counts), border)
 }
 
 /// One event at `from` with `bytes[from..to)` split at the borders of the
@@ -1901,6 +1914,58 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn region_counters_find_the_smallest_holder_and_next_boundary_in_one_pass() {
+        let make_region = |base: usize, len: usize| Region {
+            base,
+            len,
+            kind: 0,
+            flags: 0,
+            protect: 0,
+            counts: [const { AtomicU64::new(0) }; COUNTS],
+        };
+        // Deliberately unsorted, nested, and touching ranges. The smallest
+        // reservation owns an address; every start/end is a possible border.
+        let regions = vec![
+            make_region(0x1800, 0x800),
+            make_region(0x1000, 0x2000),
+            make_region(0x1400, 0x200),
+            make_region(0x3000, 0x1000),
+        ];
+        for at in [
+            0x0FFFusize,
+            0x1000,
+            0x13FF,
+            0x1400,
+            0x15FF,
+            0x1600,
+            0x17FF,
+            0x1800,
+            0x1FFF,
+            0x2000,
+            0x2FFF,
+            0x3000,
+            0x3FFF,
+            0x4000,
+            usize::MAX,
+        ] {
+            let expected_holder = regions
+                .iter()
+                .filter(|region| region.base <= at && at - region.base < region.len)
+                .min_by_key(|region| region.len);
+            let expected_border = regions
+                .iter()
+                .flat_map(|region| [region.base, region.base + region.len])
+                .filter(|&boundary| boundary > at)
+                .min()
+                .unwrap_or(usize::MAX);
+            let (actual_counts, actual_border) = counters(&regions, at);
+            let expected_counts = expected_holder.map_or(&OUTSIDE, |region| &region.counts);
+            assert!(std::ptr::eq(actual_counts, expected_counts), "holder at {at:#x}");
+            assert_eq!(actual_border, expected_border, "border at {at:#x}");
+        }
+    }
 
     #[test]
     fn owned_index_pool_taken_and_bounds_exactness() {
