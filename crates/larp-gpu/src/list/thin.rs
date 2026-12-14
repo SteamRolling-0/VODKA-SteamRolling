@@ -947,22 +947,48 @@ fn threads() -> usize {
     (cpus / 2).clamp(2, 8)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThreadCores {
+    All,
+    Frame,
+    Background,
+}
+
+/// Placement of deferred-list translators. The default is unchanged: use all
+/// process processors. On hybrid CPUs, "background" keeps these CPU-heavy
+/// workers on the efficiency cores while the title/frame threads use P-cores.
+fn thread_cores_for(value: Option<&str>) -> ThreadCores {
+    match value.map(str::trim) {
+        Some("1") => ThreadCores::Frame,
+        Some(value)
+            if value.eq_ignore_ascii_case("fast") || value.eq_ignore_ascii_case("pcores") =>
+        {
+            ThreadCores::Frame
+        }
+        Some(value)
+            if value.eq_ignore_ascii_case("background") || value.eq_ignore_ascii_case("ecores") =>
+        {
+            ThreadCores::Background
+        }
+        _ => ThreadCores::All,
+    }
+}
+
 fn start() {
     let n = threads();
     let boost_prio = !matches!(
         std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
         Some("0" | "normal" | "off" | "NORMAL" | "OFF")
     );
-    let fast_cores = matches!(
-        std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
-        Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
-    );
+    let cores = thread_cores_for(std::env::var("LARP_THIN_CORES").ok().as_deref());
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
-            if fast_cores {
-                crate::host::frame_thread();
+            match cores {
+                ThreadCores::Frame => crate::host::frame_thread(),
+                ThreadCores::Background => crate::host::background_thread(true),
+                ThreadCores::All => {}
             }
             if boost_prio {
                 crate::host::disable_thread_power_throttling();
@@ -999,7 +1025,11 @@ fn start() {
         threads = n,
         largest_first = largest_first(),
         priority = if boost_prio { "above_normal" } else { "normal" },
-        cores = if fast_cores { "fast" } else { "all" },
+        cores = match cores {
+            ThreadCores::Frame => "fast",
+            ThreadCores::Background => "background",
+            ThreadCores::All => "all",
+        },
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
     );
 }
@@ -2780,5 +2810,32 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+}
+
+
+#[cfg(test)]
+mod core_placement_tests {
+    use super::{thread_cores_for, ThreadCores};
+
+    #[test]
+    fn translator_core_placement_defaults_to_all_processors() {
+        for value in [None, Some(""), Some("all"), Some("invalid"), Some("0")] {
+            assert_eq!(thread_cores_for(value), ThreadCores::All);
+        }
+    }
+
+    #[test]
+    fn existing_fast_core_values_keep_their_meaning() {
+        for value in [Some("1"), Some("fast"), Some("FAST"), Some("pcores"), Some("PCORES")] {
+            assert_eq!(thread_cores_for(value), ThreadCores::Frame);
+        }
+    }
+
+    #[test]
+    fn background_core_aliases_select_efficiency_processors() {
+        for value in [Some("background"), Some("BACKGROUND"), Some("ecores"), Some("ECORES")] {
+            assert_eq!(thread_cores_for(value), ThreadCores::Background);
+        }
     }
 }
