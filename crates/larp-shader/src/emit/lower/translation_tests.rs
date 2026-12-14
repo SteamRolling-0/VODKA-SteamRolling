@@ -590,7 +590,7 @@ mod scalar_buffer_load_tests {
         dxil_call_count_matching(dxil, |symbol| symbol == name)
     }
 
-    fn raw_buffer_load_count(op: u8, count: u8, kind: ResourceType, heap: bool) -> usize {
+    fn scalar_buffer_load_count(op: u8, count: u8, kind: ResourceType, heap: bool) -> usize {
         let native = scalar_load_program(op, count, kind, heap);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR build");
         let dxil = emit_program(&native, &p);
@@ -615,19 +615,30 @@ mod scalar_buffer_load_tests {
     }
 
     #[test]
-    fn consecutive_scalar_buffer_loads_are_vectorized_in_all_three_paths() {
-        for kind in [ResourceType::Srv, ResourceType::Cbv] {
-            let x1 = raw_buffer_load_count(0x08, 1, kind, false);
-            assert_eq!(raw_buffer_load_count(0x09, 2, kind, false), x1, "x2 {kind:?}");
-            assert_eq!(raw_buffer_load_count(0x0A, 4, kind, false), x1, "x4 {kind:?}");
-            assert_eq!(raw_buffer_load_count(0x0B, 8, kind, false), x1 + 1, "x8 {kind:?}");
-            assert_eq!(raw_buffer_load_count(0x0C, 16, kind, false), x1 + 3, "x16 {kind:?}");
+    fn consecutive_scalar_buffer_loads_use_backend_specific_paths() {
+        // Table SRVs use vectorized raw-buffer loads (up to four dwords per call).
+        let x1 = scalar_buffer_load_count(0x08, 1, ResourceType::Srv, false);
+        assert_eq!(scalar_buffer_load_count(0x09, 2, ResourceType::Srv, false), x1, "SRV x2");
+        assert_eq!(scalar_buffer_load_count(0x0A, 4, ResourceType::Srv, false), x1, "SRV x4");
+        assert_eq!(scalar_buffer_load_count(0x0B, 8, ResourceType::Srv, false), x1 + 1, "SRV x8");
+        assert_eq!(scalar_buffer_load_count(0x0C, 16, ResourceType::Srv, false), x1 + 3, "SRV x16");
+
+        // Table CBVs use cbufferLoadLegacy for each scalar dword; they must not
+        // be mistaken for raw-buffer calls or compared with the SRV batch counts.
+        for (op, count) in [(0x08, 1), (0x09, 2), (0x0A, 4), (0x0B, 8), (0x0C, 16)] {
+            assert_eq!(
+                scalar_buffer_load_count(op, count, ResourceType::Cbv, false),
+                usize::from(count),
+                "CBV x{count}"
+            );
         }
 
-        let x1 = raw_buffer_load_count(0x08, 1, ResourceType::Srv, true);
-        assert_eq!(raw_buffer_load_count(0x09, 2, ResourceType::Srv, true), x1, "heap x2");
-        assert_eq!(raw_buffer_load_count(0x0A, 4, ResourceType::Srv, true), x1, "heap x4");
-        assert_eq!(raw_buffer_load_count(0x0B, 8, ResourceType::Srv, true), x1 + 1, "heap x8");
-        assert_eq!(raw_buffer_load_count(0x0C, 16, ResourceType::Srv, true), x1 + 3, "heap x16");
+        // Resource-heap SRVs retain the same vectorized raw-load path, with a
+        // separately emitted, guarded CBV fallback that is intentionally not counted.
+        let x1 = scalar_buffer_load_count(0x08, 1, ResourceType::Srv, true);
+        assert_eq!(scalar_buffer_load_count(0x09, 2, ResourceType::Srv, true), x1, "heap x2");
+        assert_eq!(scalar_buffer_load_count(0x0A, 4, ResourceType::Srv, true), x1, "heap x4");
+        assert_eq!(scalar_buffer_load_count(0x0B, 8, ResourceType::Srv, true), x1 + 1, "heap x8");
+        assert_eq!(scalar_buffer_load_count(0x0C, 16, ResourceType::Srv, true), x1 + 3, "heap x16");
     }
 }
