@@ -1881,42 +1881,91 @@ fn guard_view(start: usize, end: usize) -> (Vec<usize>, Option<PendingNote>) {
     (written, pending)
 }
 
+const ARM_SCRATCH_LIMIT: usize = 8192;
+
+#[derive(Default)]
+struct ArmBlocksScratch {
+    single_runs: Vec<(usize, usize)>,
+    aliased_blocks: Vec<usize>,
+}
+
+thread_local! {
+    static ARM_BLOCKS_SCRATCH: std::cell::RefCell<ArmBlocksScratch> =
+        const { std::cell::RefCell::new(ArmBlocksScratch {
+            single_runs: Vec::new(),
+            aliased_blocks: Vec::new(),
+        }) };
+}
+
+#[derive(Default)]
+struct ArmStripesScratch {
+    protected: Vec<usize>,
+    absent: Vec<usize>,
+    failed: Vec<usize>,
+    to_undo: Vec<usize>,
+}
+
+thread_local! {
+    static ARM_STRIPES_SCRATCH: std::cell::RefCell<ArmStripesScratch> =
+        const { std::cell::RefCell::new(ArmStripesScratch {
+            protected: Vec::new(),
+            absent: Vec::new(),
+            failed: Vec::new(),
+            to_undo: Vec::new(),
+        }) };
+}
+
+fn clear_arm_scratch<T>(items: &mut Vec<T>) {
+    items.clear();
+    if items.capacity() > ARM_SCRATCH_LIMIT {
+        *items = Vec::new();
+    }
+}
+
 fn arm_blocks(
     mut g: std::sync::RwLockWriteGuard<'static, Guards>,
     to_arm: Vec<usize>,
     written: &mut Vec<usize>,
 ) {
-    let mut single_runs: Vec<(usize, usize)> = Vec::new();
-    let mut aliased_blocks: Vec<usize> = Vec::new();
-    for block in to_arm {
-        let is_aliased = g.alias.contains_key(&block)
-            || g.alias_of.contains_key(&block)
-            || !crate::titleviews::aliases_of_block(block * BLOCK).is_empty();
-        if is_aliased {
-            aliased_blocks.push(block);
-        } else {
-            match single_runs.last_mut() {
-                Some((_, r_to))
-                    if *r_to == block && block_stripe(*r_to - 1) == block_stripe(block) =>
-                {
-                    *r_to = block + 1;
+    ARM_BLOCKS_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let ArmBlocksScratch { single_runs, aliased_blocks } = &mut *scratch;
+        single_runs.clear();
+        aliased_blocks.clear();
+
+        for block in to_arm {
+            let is_aliased = g.alias.contains_key(&block)
+                || g.alias_of.contains_key(&block)
+                || !crate::titleviews::aliases_of_block(block * BLOCK).is_empty();
+            if is_aliased {
+                aliased_blocks.push(block);
+            } else {
+                match single_runs.last_mut() {
+                    Some((_, r_to))
+                        if *r_to == block && block_stripe(*r_to - 1) == block_stripe(block) =>
+                    {
+                        *r_to = block + 1;
+                    }
+                    _ => single_runs.push((block, block + 1)),
                 }
-                _ => single_runs.push((block, block + 1)),
             }
         }
-    }
-    for b in aliased_blocks {
-        protect(&mut g, b, b + 1);
-        if !g.absent.contains(&b) {
-            written.extend(b * BLOCK / PAGE..(b + 1) * BLOCK / PAGE);
+        for &b in aliased_blocks.iter() {
+            protect(&mut g, b, b + 1);
+            if !g.absent.contains(&b) {
+                written.extend(b * BLOCK / PAGE..(b + 1) * BLOCK / PAGE);
+            }
         }
-    }
-    if !single_runs.is_empty() {
-        let epoch = g.remap_epoch;
-        let snap_view = VIEW_EPOCH.load(Ordering::Acquire);
-        drop(g);
-        arm_stripes_off_lock(&single_runs, epoch, snap_view, written);
-    }
+        if !single_runs.is_empty() {
+            let epoch = g.remap_epoch;
+            let snap_view = VIEW_EPOCH.load(Ordering::Acquire);
+            drop(g);
+            arm_stripes_off_lock(single_runs, epoch, snap_view, written);
+        }
+
+        clear_arm_scratch(single_runs);
+        clear_arm_scratch(aliased_blocks);
+    });
 }
 
 /// Re-arms unaliased dirty block runs `[r_from, r_to)` per [`BLOCK_LOCKS`]
@@ -1929,89 +1978,100 @@ fn arm_stripes_off_lock(
 ) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let now = hot().map(|_| std::time::Instant::now());
-    for &(r_from, r_to) in runs {
-        let stripe_idx = block_stripe(r_from);
-        let _stripe = BLOCK_LOCKS[stripe_idx]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut protected_blocks = Vec::new();
-        let mut absent_blocks = Vec::new();
-        let mut failed_blocks = Vec::new();
-        let mut old = 0;
-        let ok = crate::vmcalls::timed(
-            // SAFETY: title view memory; protected by `_stripe` off `GUARDS`.
-            || unsafe {
-                VirtualProtect(
-                    (r_from * BLOCK) as *const _,
-                    (r_to - r_from) * BLOCK,
-                    PAGE_READONLY,
-                    &mut old,
-                )
-            },
-            |_| crate::vmcalls::Vm::Protect,
-        ) != 0;
-        if ok {
-            protected_blocks.extend(r_from..r_to);
-        } else {
-            for b in r_from..r_to {
-                if set_block(b, PAGE_READONLY) {
-                    protected_blocks.push(b);
-                } else if b < uncommitted_end(b) {
-                    absent_blocks.push(b);
-                } else {
-                    failed_blocks.push(b);
+    ARM_STRIPES_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let ArmStripesScratch { protected, absent, failed, to_undo } = &mut *scratch;
+        for &(r_from, r_to) in runs {
+            protected.clear();
+            absent.clear();
+            failed.clear();
+            to_undo.clear();
+
+            let stripe_idx = block_stripe(r_from);
+            let _stripe = BLOCK_LOCKS[stripe_idx]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut old = 0;
+            let ok = crate::vmcalls::timed(
+                // SAFETY: title view memory; protected by `_stripe` off `GUARDS`.
+                || unsafe {
+                    VirtualProtect(
+                        (r_from * BLOCK) as *const _,
+                        (r_to - r_from) * BLOCK,
+                        PAGE_READONLY,
+                        &mut old,
+                    )
+                },
+                |_| crate::vmcalls::Vm::Protect,
+            ) != 0;
+            if ok {
+                protected.extend(r_from..r_to);
+            } else {
+                for b in r_from..r_to {
+                    if set_block(b, PAGE_READONLY) {
+                        protected.push(b);
+                    } else if b < uncommitted_end(b) {
+                        absent.push(b);
+                    } else {
+                        failed.push(b);
+                    }
                 }
             }
-        }
-        let mut to_undo = Vec::new();
-        {
-            let mut g = guards_mut();
-            let valid_epoch =
-                g.remap_epoch == epoch && VIEW_EPOCH.load(Ordering::Acquire) == snap_view;
-            for b in absent_blocks {
-                if valid_epoch && g.is_covered(b, b + 1) && g.dirty.contains(&b) {
-                    g.absent.insert(b);
-                    g.dirty.remove(&b);
-                    PUBLISHED.clear(b);
+            {
+                let mut g = guards_mut();
+                let valid_epoch =
+                    g.remap_epoch == epoch && VIEW_EPOCH.load(Ordering::Acquire) == snap_view;
+                for &b in absent.iter() {
+                    if valid_epoch && g.is_covered(b, b + 1) && g.dirty.contains(&b) {
+                        g.absent.insert(b);
+                        g.dirty.remove(&b);
+                        PUBLISHED.clear(b);
+                    }
                 }
-            }
-            for b in failed_blocks {
-                written.extend(b * BLOCK / PAGE..(b + 1) * BLOCK / PAGE);
-            }
-            for b in protected_blocks {
-                if valid_epoch
-                    && g.is_covered(b, b + 1)
-                    && g.dirty.contains(&b)
-                    && !g.clean.contains(&b)
-                    && !g.absent.contains(&b)
-                    && !g.protected.contains(&b)
-                {
-                    g.protected.insert(b);
-                    g.clean.insert(b);
-                    g.dirty.remove(&b);
-                    if let Some(now) = now {
-                        g.guarded_at.insert(b, now);
-                    }
+                for &b in failed.iter() {
                     written.extend(b * BLOCK / PAGE..(b + 1) * BLOCK / PAGE);
-                } else {
-                    written.extend(b * BLOCK / PAGE..(b + 1) * BLOCK / PAGE);
-                    if !g.protected.contains(&b) && !g.alias.contains_key(&b) {
-                        bump_region_epochs(b * BLOCK, (b + 1) * BLOCK);
-                        to_undo.push(b);
+                }
+                for &b in protected.iter() {
+                    if valid_epoch
+                        && g.is_covered(b, b + 1)
+                        && g.dirty.contains(&b)
+                        && !g.clean.contains(&b)
+                        && !g.absent.contains(&b)
+                        && !g.protected.contains(&b)
+                    {
+                        g.protected.insert(b);
+                        g.clean.insert(b);
+                        g.dirty.remove(&b);
+                        if let Some(now) = now {
+                            g.guarded_at.insert(b, now);
+                        }
+                        written.extend(b * BLOCK / PAGE..(b + 1) * BLOCK / PAGE);
+                    } else {
+                        written.extend(b * BLOCK / PAGE..(b + 1) * BLOCK / PAGE);
+                        if !g.protected.contains(&b) && !g.alias.contains_key(&b) {
+                            bump_region_epochs(b * BLOCK, (b + 1) * BLOCK);
+                            to_undo.push(b);
+                        }
                     }
+                }
+                if !to_undo.is_empty() {
+                    OFF_LOCK_OPEN[stripe_idx].fetch_add(1, Ordering::SeqCst);
                 }
             }
             if !to_undo.is_empty() {
-                OFF_LOCK_OPEN[stripe_idx].fetch_add(1, Ordering::SeqCst);
+                for &b in to_undo.iter() {
+                    set_block(b, PAGE_READWRITE);
+                }
+                OFF_LOCK_OPEN[stripe_idx].fetch_sub(1, Ordering::Release);
             }
+            // This worker repeatedly re-arms ranges. Keep normal buffers but
+            // do not retain an unexpectedly large mapping burst indefinitely.
+            clear_arm_scratch(protected);
+            clear_arm_scratch(absent);
+            clear_arm_scratch(failed);
+            clear_arm_scratch(to_undo);
         }
-        if !to_undo.is_empty() {
-            for b in to_undo {
-                set_block(b, PAGE_READWRITE);
-            }
-            OFF_LOCK_OPEN[stripe_idx].fetch_sub(1, Ordering::Release);
-        }
-    }
+    });
 }
 
 /// Whether `block` rests unguarded ([`hot`]) now; a rest that ended is
@@ -4066,6 +4126,27 @@ mod opening_scratch_tests {
         let mut oversized = Vec::with_capacity(super::OPENING_SCRATCH_LIMIT + 1);
         oversized.push(1u8);
         clear_opening_scratch(&mut oversized);
+        assert!(oversized.is_empty());
+        assert_eq!(oversized.capacity(), 0);
+    }
+}
+
+
+#[cfg(test)]
+mod arm_scratch_tests {
+    use super::{clear_arm_scratch, ARM_SCRATCH_LIMIT};
+
+    #[test]
+    fn arm_scratch_retains_normal_capacity_and_releases_oversized_capacity() {
+        let mut normal = Vec::with_capacity(32);
+        normal.push(1usize);
+        clear_arm_scratch(&mut normal);
+        assert!(normal.is_empty());
+        assert!(normal.capacity() >= 32);
+
+        let mut oversized = Vec::with_capacity(ARM_SCRATCH_LIMIT + 1);
+        oversized.push(1usize);
+        clear_arm_scratch(&mut oversized);
         assert!(oversized.is_empty());
         assert_eq!(oversized.capacity(), 0);
     }
