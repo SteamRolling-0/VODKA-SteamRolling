@@ -448,7 +448,7 @@ impl Shader {
             }
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
             let zone = larp_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, false, spill_cell);
+            let done = translate(&self.container, false, false, spill_cell);
             drop(zone);
             match done {
                 Ok(mut t) => { t.store_dxil(); Some(t) },

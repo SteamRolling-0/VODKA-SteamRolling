@@ -13960,7 +13960,7 @@ impl HostList {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                     ..Default::default()
                 }]);
-                self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, copy_len);
+                self.list.CopyBufferRegion(&*buffer, at, &shadow.buffer, offset, copy_len);
                 self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                     std::ptr::from_ref(shadow) as usize,
                     address as usize,
@@ -13974,7 +13974,7 @@ impl HostList {
                     D3D12_RESOURCE_STATE_COMMON,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                self.list.CopyBufferRegion(buffer, at + copy_len, zero, 0, need - copy_len);
+                self.list.CopyBufferRegion(&*buffer, at + copy_len, zero, 0, need - copy_len);
                 self.list.ResourceBarrier(&[transition(
                     zero,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
