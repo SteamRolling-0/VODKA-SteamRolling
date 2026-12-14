@@ -7514,7 +7514,7 @@ mod wide_chunk_tests {
 
 #[cfg(test)]
 mod card_dirty_join_tests {
-    use super::join_card_ranges;
+    use super::join_ranges_in_place;
 
     #[test]
     fn card_dirty_ranges_join_in_place_without_losing_gaps() {
