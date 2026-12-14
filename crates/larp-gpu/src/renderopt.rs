@@ -167,7 +167,6 @@ impl Mirror {
             .then(|| Box::new(Self::allocate(words, slots)))
     }
 
-    #[cfg(test)]
     pub(crate) fn allocate(words: usize, slots: usize) -> Self {
         Self {
             strides: (0..words).map(|_| AtomicU32::new(0)).collect(),
