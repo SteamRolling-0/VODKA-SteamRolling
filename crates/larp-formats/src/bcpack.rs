@@ -591,7 +591,14 @@ fn lanes_decode(
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 support was checked immediately above.
-        return unsafe { simd::lanes_avx2(t, widths, per, blocks, src, records) };
+        if unsafe { simd::lanes_avx2(t, widths, per, blocks, src, records) }.is_ok() {
+            return Ok(());
+        }
+
+        // The accelerated schedule can conservatively exhaust on valid short
+        // GDK streams at a lane-fragment boundary. Retry with the scalar
+        // reference schedule; malformed streams are still rejected there.
+        records.fill(0);
     }
     let mut next = src.iter().copied();
     lanes(t, widths, per, blocks, |_| next.next(), records)
