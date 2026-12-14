@@ -2327,7 +2327,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
     }
     let mut to_open = Vec::new();
     let opened = open_into(g, start, end, &mut to_open);
-    open_blocks(to_open);
+    open_blocks(&mut to_open);
     opened
 }
 
@@ -2342,40 +2342,83 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
 /// under Wine (`crate::vmcalls`). What it costs: a piece opened ahead whose
 /// bytes turn out to need no write counts as written at its copy's next
 /// refresh, which then copies it once more.
-pub(crate) fn opening(ranges: impl Iterator<Item = (usize, usize)>) {
-    // What shaders wrote goes back there: not final any longer
-    // (`crate::finals`).
-    let ranges: Vec<(usize, usize)> = ranges.collect();
-    for &(at, len) in &ranges {
-        crate::finals::written(at, len, true);
+/// Reused by batched copy-back range opening on each submission worker.
+#[derive(Default)]
+struct OpeningScratch {
+    spans: Vec<(usize, usize)>,
+    stripes: Vec<usize>,
+    to_open: Vec<usize>,
+}
+
+const OPENING_SCRATCH_LIMIT: usize = 8192;
+
+thread_local! {
+    static OPENING_SCRATCH: std::cell::RefCell<OpeningScratch> =
+        const { std::cell::RefCell::new(OpeningScratch {
+            spans: Vec::new(),
+            stripes: Vec::new(),
+            to_open: Vec::new(),
+        }) };
+}
+
+fn clear_opening_scratch<T>(items: &mut Vec<T>) {
+    items.clear();
+    if items.capacity() > OPENING_SCRATCH_LIMIT {
+        *items = Vec::new();
     }
-    let ranges = ranges.into_iter();
-    // The byte ranges whose guarded blocks are opened.
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    let mut stripes: Vec<usize> = Vec::new();
-    for (at, len) in ranges {
-        let end = at.saturating_add(len);
-        if at < end {
-            let s0 = (at / BLOCK) / STRIPE_BLOCKS;
-            let s1 = ((end - 1) / BLOCK) / STRIPE_BLOCKS;
-            if s1 - s0 + 1 >= BLOCK_STRIPES {
-                stripes.extend(0..BLOCK_STRIPES);
-            } else {
-                stripes.extend((s0..=s1).map(|s| s & (BLOCK_STRIPES - 1)));
-            }
+}
+
+fn append_opening_range(
+    at: usize,
+    len: usize,
+    spans: &mut Vec<(usize, usize)>,
+    stripes: &mut Vec<usize>,
+) {
+    let end = at.saturating_add(len);
+    if at < end {
+        let s0 = (at / BLOCK) / STRIPE_BLOCKS;
+        let s1 = ((end - 1) / BLOCK) / STRIPE_BLOCKS;
+        if s1 - s0 + 1 >= BLOCK_STRIPES {
+            stripes.extend(0..BLOCK_STRIPES);
+        } else {
+            stripes.extend((s0..=s1).map(|s| s & (BLOCK_STRIPES - 1)));
         }
-        spans.push((at, end));
     }
-    let _stripes = lock_block_stripe_list(&mut stripes);
-    let mut g = guards_mut();
-    // Every opening under one hold (a block taken off the guards here is
-    // read-only until `open_blocks` below, and a write to it meanwhile must
-    // find the lock held).
-    let mut to_open = Vec::new();
-    for (a, b) in spans {
-        open_into(&mut g, a, b, &mut to_open);
-    }
-    open_blocks(to_open);
+    spans.push((at, end));
+}
+
+pub(crate) fn opening(ranges: impl Iterator<Item = (usize, usize)>) {
+    OPENING_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let OpeningScratch { spans, stripes, to_open } = &mut *scratch;
+        spans.clear();
+        stripes.clear();
+        to_open.clear();
+
+        // Notify final-range tracking in the original input order, before
+        // taking any guard or stripe locks. Build the two reusable plans in
+        // the same pass instead of collecting the input into a temporary Vec.
+        for (at, len) in ranges {
+            crate::finals::written(at, len, true);
+            append_opening_range(at, len, spans, stripes);
+        }
+
+        let _stripes = lock_block_stripe_list(stripes);
+        let mut g = guards_mut();
+        // Every opening under one hold (a block taken off the guards here is
+        // read-only until `open_blocks` below, and a write to it meanwhile must
+        // find the lock held).
+        for &(a, b) in spans.iter() {
+            open_into(&mut g, a, b, to_open);
+        }
+        open_blocks(to_open);
+        drop(g);
+        drop(_stripes);
+
+        clear_opening_scratch(spans);
+        clear_opening_scratch(stripes);
+        clear_opening_scratch(to_open);
+    });
 }
 
 /// [`open`]'s notes; the blocks to give write access back to are put in
@@ -2431,7 +2474,7 @@ fn open_into(g: &mut Guards, start: usize, end: usize, to_open: &mut Vec<usize>)
 
 /// Gives write access back to `to_open` (blocks [`open_into`] took off the
 /// guards), one protection change per run of adjoining blocks.
-fn open_blocks(mut to_open: Vec<usize>) {
+fn open_blocks(to_open: &mut Vec<usize>) {
     let _zone = larp_tracy::zone!("guards: open blocks");
     use windows_sys::Win32::System::Memory::PAGE_READWRITE;
     if !to_open.is_empty() {
@@ -3972,5 +4015,58 @@ mod watch_tests {
             AHEAD_ACTIVE.store(prev.3, Ordering::Release);
         }
         journal_clear_range(first, last);
+    }
+}
+
+
+#[cfg(test)]
+mod opening_scratch_tests {
+    use super::{append_opening_range, clear_opening_scratch, BLOCK, BLOCK_STRIPES, STRIPE_BLOCKS};
+
+    #[test]
+    fn opening_range_tracks_spans_and_wrapped_stripes() {
+        let first_block = STRIPE_BLOCKS * (BLOCK_STRIPES - 1);
+        let at = first_block * BLOCK;
+        let len = BLOCK * STRIPE_BLOCKS * 2;
+        let mut spans = Vec::new();
+        let mut stripes = Vec::new();
+
+        append_opening_range(at, len, &mut spans, &mut stripes);
+        stripes.sort_unstable();
+        stripes.dedup();
+
+        assert_eq!(spans, vec![(at, at + len)]);
+        assert_eq!(stripes, vec![0, BLOCK_STRIPES - 1]);
+    }
+
+    #[test]
+    fn opening_range_covering_every_stripe_selects_each_once() {
+        let mut spans = Vec::new();
+        let mut stripes = Vec::new();
+        append_opening_range(
+            0,
+            BLOCK * STRIPE_BLOCKS * BLOCK_STRIPES,
+            &mut spans,
+            &mut stripes,
+        );
+        stripes.sort_unstable();
+        stripes.dedup();
+
+        assert_eq!(stripes, (0..BLOCK_STRIPES).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn opening_scratch_retains_normal_capacity_and_releases_oversized_capacity() {
+        let mut normal = Vec::with_capacity(16);
+        normal.push(1u8);
+        clear_opening_scratch(&mut normal);
+        assert!(normal.is_empty());
+        assert!(normal.capacity() >= 16);
+
+        let mut oversized = Vec::with_capacity(super::OPENING_SCRATCH_LIMIT + 1);
+        oversized.push(1u8);
+        clear_opening_scratch(&mut oversized);
+        assert!(oversized.is_empty());
+        assert_eq!(oversized.capacity(), 0);
     }
 }
