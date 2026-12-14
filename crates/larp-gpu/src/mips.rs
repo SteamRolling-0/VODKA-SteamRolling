@@ -674,13 +674,78 @@ unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
+/// Retain a normal mip batch's operation storage between submissions, but do
+/// not pin a pathological burst's allocation to the submission thread.
+const OPS_SPARE_MAX_BYTES: usize = 256 << 10;
+thread_local! {
+    static OPS_SPARE: std::cell::RefCell<Vec<Op>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn recycle_vec<T>(
+    spare: &std::cell::RefCell<Vec<T>>,
+    mut items: Vec<T>,
+    max_bytes: usize,
+) {
+    // Release all resource references at the same point the former drop(items)
+    // occurred, while retaining only the allocation for a later batch.
+    items.clear();
+    if items.capacity().saturating_mul(std::mem::size_of::<T>()) > max_bytes {
+        return;
+    }
+    let mut spare = spare.borrow_mut();
+    if spare.capacity() < items.capacity() {
+        *spare = items;
+    }
+}
+
 fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
-/// What waits for the submission about to start, in order.
+/// Takes the queued operations, giving producers a recycled empty vector
+/// while the submission thread processes this batch.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    let spare = OPS_SPARE.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    std::mem::replace(
+        &mut *OPS.lock().unwrap_or_else(|e| e.into_inner()),
+        spare,
+    )
+}
+
+/// Recycles a completed batch after its resources have been retired.
+pub(crate) fn recycle(ops: Vec<Op>) {
+    OPS_SPARE.with(|slot| recycle_vec(slot, ops, OPS_SPARE_MAX_BYTES));
+}
+
+#[cfg(test)]
+mod ops_scratch_tests {
+    use super::recycle_vec;
+    use std::cell::RefCell;
+
+    #[test]
+    fn completed_batches_clear_entries_and_retain_bounded_capacity() {
+        let spare = RefCell::new(Vec::new());
+        let mut batch = Vec::with_capacity(64);
+        batch.extend(0..32usize);
+        recycle_vec(&spare, batch, usize::MAX);
+        assert!(spare.borrow().is_empty());
+        assert!(spare.borrow().capacity() >= 64);
+
+        let smaller = Vec::with_capacity(8);
+        recycle_vec(&spare, smaller, usize::MAX);
+        assert!(spare.borrow().is_empty());
+        assert!(spare.borrow().capacity() >= 64, "a smaller batch must not shrink the spare");
+    }
+
+    #[test]
+    fn oversized_batches_are_released_instead_of_retained() {
+        let spare = RefCell::new(Vec::new());
+        let oversized = Vec::<u8>::with_capacity(1024);
+        recycle_vec(&spare, oversized, 128);
+        assert!(spare.borrow().is_empty());
+        assert_eq!(spare.borrow().capacity(), 0);
+    }
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
