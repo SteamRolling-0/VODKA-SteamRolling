@@ -26,6 +26,8 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+mod water;
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -8242,6 +8244,22 @@ impl State {
             },
             None => None,
         };
+        // The water resolve writes a full-resolution dispatch record beside the
+        // half-resolution record the title submits. Reuse it only when both
+        // texture extents and the complete record are proven to match.
+        let water = if kind == DISPATCH && max == 1 && count.is_none() {
+            let span = args.span();
+            let records = crate::indirect::Records {
+                buffer_start: span.0,
+                address: arguments,
+                bytes: len,
+                counter: count,
+            };
+            self.water_arguments(p, &records, span)
+        } else {
+            None
+        };
+        let arguments = water.as_ref().map_or(arguments, |r| r.address);
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
@@ -8253,7 +8271,8 @@ impl State {
             None
         };
         let hash = based.and(p.stages.first()).map(|stage| stage.shader.hash.as_str());
-        let exempt = hash.and_then(crate::indirect::bounded);
+        let exempt = hash.and_then(crate::indirect::bounded)
+            .filter(|_| !water.is_some_and(|record| record.needs_split));
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let (clamped, at, exec_kind, exec_stride) = {
