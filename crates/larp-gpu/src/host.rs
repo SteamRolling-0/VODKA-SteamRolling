@@ -11551,6 +11551,27 @@ impl Host {
     /// reads the texture the title presents and textures of the caller's
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
+    /// The physical adapter selected for this device (not the emulated title adapter).
+    pub(crate) fn nr_adapter(&self) -> Option<windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1> {
+        // SAFETY: the retained DXGI adapter is live and GetDesc1 is a read-only query.
+        unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()
+    }
+
+    /// Run a layer-owned pass over the presented picture after all title work
+    /// on either queue, and order subsequent compute submissions behind it.
+    pub(crate) fn run_own_over_picture(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        fence: &ID3D12Fence,
+        value: u64,
+    ) -> windows::core::Result<()> {
+        let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
+        let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        drop(locking);
+        self.graphics_send(crate::queues::SEND_LAYER_PASSES, |_| false);
+        self.run_own(list, fence, value)
+    }
+
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
