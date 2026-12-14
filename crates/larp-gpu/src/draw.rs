@@ -2052,7 +2052,7 @@ fn table_constants(
                 inc_card_constants(8);
                 if let Some(at) = piece_constants(list, address, size) {
                     inc_card_constants(9);
-                    return Ok(Some(at));
+                    return Some(at);
                 }
             }
             inc_card_constants(which + 1);
@@ -2062,7 +2062,7 @@ fn table_constants(
             "no room for the view in the host buffer"
         } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256)) {
             inc_card_constants(which);
-            return Ok(Some(Constants::At(shadow.buffer.clone(), offset)));
+            return Some(Constants::At(shadow.buffer.clone(), offset));
         } else {
             "not on 256 bytes of the host buffer's own bytes"
         };
@@ -3893,8 +3893,8 @@ impl State {
             // ([`view_bias`]; a bind takes it with the list's memo,
             // `State::bind`.)
             return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| {
-                crate::shadow::find(a, 1).map(|s| (s.offset(a) & 15) as u32)
-            });
+                Ok(crate::shadow::try_find(a, 1)?.map(|s| (s.offset(a) & 15) as u32))
+            }).unwrap_or(0);
         }
         if kind.wrapping_sub(larp_shader::emit::sites::USER_RTAS) < u32::from(larp_shader::emit::sites::RTAS_VIEWS) {
             // The host structure view a ray query traces (`bind` binds it); the shader
