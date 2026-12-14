@@ -2675,7 +2675,6 @@ pub(crate) fn try_buffer_copy(view: &View) -> MakeResult<BufferCopy> {
     Ok(buffer_copy_watched(view)?.and_then(|(copy, _)| copy))
 }
 
-#[cfg(feature = "diagnostics")]
 pub(crate) fn buffer_copy(view: &View) -> Option<BufferCopy> {
     try_buffer_copy(view).ok().flatten()
 }
