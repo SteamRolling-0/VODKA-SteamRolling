@@ -186,6 +186,10 @@ struct Lines {
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
 }
 
+/// Common shadow/card range batches fit in a few inline intervals.
+type InlineRanges = smallvec::SmallVec<[(usize, usize); 4]>;
+pub(crate) type CardDirtyRanges = InlineRanges;
+
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
 struct Card {
@@ -200,7 +204,7 @@ struct Card {
     before: Mutex<Option<ID3D12Resource>>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
-    dirty: Mutex<Vec<(usize, usize)>>,
+    dirty: Mutex<CardDirtyRanges>,
     /// Lock-free hint: true whenever `dirty` may be non-empty (LarpCity #5646).
     has_dirty: AtomicBool,
     /// The offsets that went from `dirty` to the card's side, each with the number of the send that took it
@@ -508,18 +512,18 @@ fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *
 /// `active_sent` hints (LarpCity #5646). Caller must serialize per-card
 /// calls (e.g. under `CARDED`).
 fn take_card_dirty(
-    dirty: &Mutex<Vec<(usize, usize)>>,
+    dirty: &Mutex<CardDirtyRanges>,
     has_dirty: &AtomicBool,
     sent: &Mutex<Vec<(usize, usize, u64)>>,
     has_sent: &AtomicBool,
     active_sent: &AtomicUsize,
     fetched: u64,
     sent_as: u64,
-) -> Vec<(usize, usize)> {
+) -> CardDirtyRanges {
     let dirty_hint = has_dirty.load(Ordering::Acquire);
     let sent_hint = has_sent.load(Ordering::Acquire);
     if !dirty_hint && !sent_hint {
-        return Vec::new();
+        return CardDirtyRanges::new();
     }
     let mut dirty_guard = dirty.lock().unwrap_or_else(|e| e.into_inner());
     has_dirty.store(false, Ordering::Release);
@@ -544,7 +548,7 @@ fn take_card_dirty(
 /// under `dirty`'s lock: a sweep that clears `any_dirty` before this store
 /// finds it set again at the next one ([`card_sweep_due`], LarpCity #5646).
 fn mark_card_dirty(
-    dirty: &Mutex<Vec<(usize, usize)>>,
+    dirty: &Mutex<CardDirtyRanges>,
     has_dirty: &AtomicBool,
     any_dirty: &AtomicBool,
     from: usize,
@@ -573,7 +577,7 @@ fn card_sweep_due(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool {
 
 /// Coalesces overlapping or adjacent half-open ranges in place, retaining
 /// the vector's allocation and discarding empty declarations.
-fn join_ranges_in_place(ranges: &mut Vec<(usize, usize)>) {
+fn join_ranges_in_place(ranges: &mut CardDirtyRanges) {
     ranges.sort_unstable();
     let mut written = 0;
     for read in 0..ranges.len() {
@@ -591,12 +595,14 @@ fn join_ranges_in_place(ranges: &mut Vec<(usize, usize)>) {
     ranges.truncate(written);
 }
 
-pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+pub(crate) fn card_dirty(sent_as: u64) -> smallvec::SmallVec<[(Arc<Shadow>, CardDirtyRanges); 4]> {
     if !card_sweep_due(&CARD_ANY_DIRTY, &CARD_ACTIVE_SENT) {
-        return Vec::new();
+        return smallvec::SmallVec::new();
     }
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    let mut out = Vec::with_capacity(carded.len());
+    // Most submissions dirty only a small subset of the carded shadows.
+    // Grow on demand instead of reserving a slot for every live carded copy.
+    let mut out = smallvec::SmallVec::new();
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
     carded.retain(|weak| {
         let Some(shadow) = weak.upgrade() else {
@@ -645,7 +651,7 @@ fn clip_join_ranges(
     ranges: &[(usize, usize)],
     start: usize,
     end: usize,
-    out: &mut Vec<(usize, usize)>,
+    out: &mut InlineRanges,
 ) {
     out.clear();
     out.extend(
@@ -1104,7 +1110,7 @@ thread_local! {
 
 #[derive(Default)]
 struct TakeExactScratch {
-    clipped: Vec<(usize, usize)>,
+    clipped: InlineRanges,
     busy: Vec<(usize, usize)>,
     free: Vec<(usize, usize)>,
 }
@@ -4239,7 +4245,7 @@ impl Shadow {
             // Do not let an unusually large view permanently pin scratch
             // storage on a long-lived worker thread.
             if clipped.capacity() > 8192 {
-                *clipped = Vec::new();
+                *clipped = InlineRanges::new();
             }
             if busy.capacity() > 8192 {
                 *busy = Vec::new();
@@ -5396,22 +5402,45 @@ pub(crate) fn in_null_page(address: u64) -> bool {
     address < NULL_PAGE
 }
 
-/// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
-/// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
-/// or `None` if it could not be made.
+/// A failed resource make is retried on a later frame, rather than
+/// being cached as a permanent process-wide failure. Two successful asks
+/// racing may both make; OnceLock retains one and drops the unused resource.
+fn kept_once<'a, T>(
+    cell: &'a std::sync::OnceLock<T>,
+    failed: &std::sync::atomic::AtomicU64,
+    frame: u64,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<&'a T> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some(kept) = cell.get() {
+        return Some(kept);
+    }
+    if failed.load(Relaxed) == frame.saturating_add(1) {
+        return None;
+    }
+    let Some(made) = make() else {
+        failed.store(frame.saturating_add(1), Relaxed);
+        return None;
+    };
+    Some(cell.get_or_init(|| made))
+}
+
+/// A buffer of zeros of 64 KiB, made at the first ask that succeeds:
+/// what a root view at a null address reads ([`NULL_PAGE`]). A failed
+/// allocation is retried in a later frame. Its GPU address, or `None` if
+/// this ask could not make it.
 pub(crate) fn zeros() -> Option<u64> {
-    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
-    ZEROS
-        .get_or_init(|| {
-            // A committed resource starts zeroed.
-            let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
-            crate::host::name(&buffer, || "zeros for views at a null address".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some((buffer, gpu))
-        })
-        .as_ref()
-        .map(|z| z.1)
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
+        // A committed resource starts zeroed.
+        let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
+        crate::host::name(&buffer, || "zeros for views at a null address".into());
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Some((buffer, gpu))
+    })
+    .map(|z| z.1)
 }
 
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in
@@ -6551,8 +6580,8 @@ mod card_dirty_tests {
 
     fn card_dirty_from<T>(
         carded: &Mutex<Vec<std::sync::Weak<T>>>,
-        mut take: impl FnMut(&T) -> Vec<(usize, usize)>,
-    ) -> Vec<(Arc<T>, Vec<(usize, usize)>)> {
+        mut take: impl FnMut(&T) -> CardDirtyRanges,
+    ) -> Vec<(Arc<T>, CardDirtyRanges)> {
         let carded = carded.lock().unwrap_or_else(|e| e.into_inner());
         carded
             .iter()
@@ -6567,7 +6596,7 @@ mod card_dirty_tests {
 
     #[test]
     fn take_card_dirty_tracks_dirty_sent_and_active_counter_lifecycle() {
-        let dirty = Mutex::new(Vec::new());
+        let dirty = Mutex::new(CardDirtyRanges::new());
         let has_dirty = AtomicBool::new(false);
         let sent = Mutex::new(Vec::new());
         let has_sent = AtomicBool::new(false);
@@ -6584,7 +6613,7 @@ mod card_dirty_tests {
         has_dirty.store(true, Ordering::Release);
 
         let drained = take_card_dirty(&dirty, &has_dirty, &sent, &has_sent, &active_sent, 0, 5);
-        assert_eq!(drained, vec![(0, 64), (128, 256)]);
+        assert_eq!(drained.as_slice(), &[(0, 64), (128, 256)]);
         assert!(!has_dirty.load(Ordering::Acquire));
         assert!(has_sent.load(Ordering::Acquire));
         assert_eq!(active_sent.load(Ordering::Acquire), 1);
@@ -6593,7 +6622,7 @@ mod card_dirty_tests {
         dirty.lock().unwrap().push((256, 320));
         has_dirty.store(true, Ordering::Release);
         let drained2 = take_card_dirty(&dirty, &has_dirty, &sent, &has_sent, &active_sent, 4, 6);
-        assert_eq!(drained2, vec![(256, 320)]);
+        assert_eq!(drained2.as_slice(), &[(256, 320)]);
         assert!(has_sent.load(Ordering::Acquire));
         assert_eq!(active_sent.load(Ordering::Acquire), 1);
 
@@ -6621,7 +6650,7 @@ mod card_dirty_tests {
     fn concurrent_marks_against_sweeps_lose_no_dirty_range() {
         struct TestCard {
             id: usize,
-            dirty: Mutex<Vec<(usize, usize)>>,
+            dirty: Mutex<CardDirtyRanges>,
             has_dirty: AtomicBool,
             sent: Mutex<Vec<(usize, usize, u64)>>,
             has_sent: AtomicBool,
@@ -6636,7 +6665,7 @@ mod card_dirty_tests {
             .map(|id| {
                 Arc::new(TestCard {
                     id,
-                    dirty: Mutex::new(Vec::new()),
+                    dirty: Mutex::new(CardDirtyRanges::new()),
                     has_dirty: AtomicBool::new(false),
                     sent: Mutex::new(Vec::new()),
                     has_sent: AtomicBool::new(false),
@@ -6730,7 +6759,7 @@ mod card_dirty_tests {
         use std::time::Instant;
 
         struct BenchCard {
-            dirty: Mutex<Vec<(usize, usize)>>,
+            dirty: Mutex<CardDirtyRanges>,
             has_dirty: AtomicBool,
             sent: Mutex<Vec<(usize, usize, u64)>>,
             has_sent: AtomicBool,
@@ -6745,7 +6774,7 @@ mod card_dirty_tests {
         let cards: Vec<Arc<BenchCard>> = (0..CARDS)
             .map(|_| {
                 Arc::new(BenchCard {
-                    dirty: Mutex::new(Vec::new()),
+                    dirty: Mutex::new(CardDirtyRanges::new()),
                     has_dirty: AtomicBool::new(false),
                     sent: Mutex::new(Vec::new()),
                     has_sent: AtomicBool::new(false),
@@ -7509,15 +7538,16 @@ mod wide_chunk_tests {
 
 #[cfg(test)]
 mod card_dirty_join_tests {
-    use super::join_ranges_in_place;
+    use super::{join_ranges_in_place, CardDirtyRanges};
 
     #[test]
     fn card_dirty_ranges_join_in_place_without_losing_gaps() {
-        let mut ranges = vec![(40, 48), (8, 16), (12, 20), (20, 24), (64, 64), (32, 36)];
+        let mut ranges = CardDirtyRanges::new();
+        ranges.extend([(40, 48), (8, 16), (12, 20), (20, 24), (64, 64), (32, 36)]);
         let capacity = ranges.capacity();
         join_ranges_in_place(&mut ranges);
-        assert_eq!(ranges, vec![(8, 24), (32, 36), (40, 48)]);
-        assert!(ranges.capacity() >= capacity);
+        assert_eq!(ranges.as_slice(), &[(8, 24), (32, 36), (40, 48)]);
+        assert!(capacity >= 4 && ranges.capacity() >= capacity);
     }
 
 
@@ -7530,10 +7560,11 @@ mod card_dirty_join_tests {
         for &a in &intervals {
             for &b in &intervals {
                 for &c in &intervals {
-                    let mut input = vec![a, b, c];
+                    let mut input = CardDirtyRanges::new();
+                    input.extend([a, b, c]);
                     let expected = joined(input.iter().copied().filter(|r| r.0 < r.1).collect());
                     join_ranges_in_place(&mut input);
-                    assert_eq!(input, expected, "input intervals: {a:?}, {b:?}, {c:?}");
+                    assert_eq!(input.as_slice(), expected.as_slice(), "input intervals: {a:?}, {b:?}, {c:?}");
                 }
             }
         }
@@ -7721,7 +7752,7 @@ mod card_compare_threshold_tests {
 
 #[cfg(test)]
 mod take_exact_range_scratch_tests {
-    use super::clip_join_ranges;
+    use super::{clip_join_ranges, InlineRanges};
 
     #[test]
     fn clipping_coalesces_unsorted_overlapping_touching_and_empty_ranges() {
@@ -7734,22 +7765,22 @@ mod take_exact_range_scratch_tests {
             (80, 96),
             (0, 8),
         ];
-        let mut clipped = Vec::new();
+        let mut clipped = InlineRanges::new();
         clip_join_ranges(&ranges, 8, 44, &mut clipped);
-        assert_eq!(clipped, vec![(8, 20), (24, 44)]);
+        assert_eq!(clipped.as_slice(), &[(8, 20), (24, 44)]);
         let capacity = clipped.capacity();
 
         clip_join_ranges(&[], 8, 44, &mut clipped);
         assert!(clipped.is_empty());
-        assert!(clipped.capacity() >= capacity);
+        assert!(capacity >= 4 && clipped.capacity() >= capacity);
     }
 
     #[test]
     fn clipping_discards_ranges_outside_the_shadow() {
         let ranges = [(0, 4), (48, 64), (16, 24)];
-        let mut clipped = Vec::new();
+        let mut clipped = InlineRanges::new();
         clip_join_ranges(&ranges, 8, 40, &mut clipped);
-        assert_eq!(clipped, vec![(16, 24)]);
+        assert_eq!(clipped.as_slice(), &[(16, 24)]);
     }
 }
 
@@ -7781,5 +7812,37 @@ mod final_refresh_piece_scratch_tests {
         let mut pieces = Vec::new();
         assert!(append_final_refresh_pieces(&mut pieces, (10, 20), Some(Vec::new())));
         assert!(pieces.is_empty());
+    }
+}
+
+
+#[cfg(test)]
+mod kept_once_tests {
+    use super::kept_once;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::OnceLock;
+
+    #[test]
+    fn failed_make_is_suppressed_for_one_frame_then_retried_and_kept() {
+        let cell = OnceLock::new();
+        let failed = AtomicU64::new(0);
+        let attempts = AtomicUsize::new(0);
+
+        assert!(kept_once(&cell, &failed, 10, || {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            None::<u32>
+        }).is_none());
+        assert!(kept_once(&cell, &failed, 10, || {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Some(11u32)
+        }).is_none(), "do not retry repeatedly in the same frame");
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+
+        assert_eq!(*kept_once(&cell, &failed, 11, || {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Some(42u32)
+        }).unwrap(), 42);
+        assert_eq!(*kept_once(&cell, &failed, 12, || panic!("a kept value must not be remade")).unwrap(), 42);
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
     }
 }

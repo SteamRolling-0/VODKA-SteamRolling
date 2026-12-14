@@ -967,6 +967,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     crate::dlssfg::discard_recording(this);
     larp_tracy::title_thread_name("title: records lists");
+    recording_priority();
     let _zone = larp_tracy::zone!("list: reset");
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
@@ -990,6 +991,179 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         state.reset(pipeline);
     });
     S_OK
+}
+
+/// The title's recording threads (`LARP_OPT_RECORD_PRIORITY`, opt-in): a
+/// thread that resets one of the title's lists, below
+/// `THREAD_PRIORITY_HIGHEST`, is raised to it for as long as the setting
+/// asks, and put back to the priority it had when it no longer does.
+///
+/// The title runs its fourteen job threads at `HIGHEST` and the threads
+/// that record its lists at `NORMAL`. On the console each has a processor
+/// of its own; on a host with fewer cores than the title keeps busy (an
+/// 8-core Ryzen 7 3700X: the process held ~92% of all 16 hardware threads
+/// in the city) the scheduler lets any ready job thread go first, and the
+/// long recording tasks at the end of a frame wait. Measured there
+/// (RTX 3080), two distinct runs: an A/B/A/B run reading frame time
+/// against draws gave 2.3 ms less a frame (+-0.45), and the later city
+/// `ab`-mode run gave -3.6 ms (+-0.5) on 8 cores and -6.1 ms (+-0.5) on
+/// 6 cores. Different scenes and protocols, same direction: the gain is
+/// in the holes between submissions, with GPU busy unchanged. Only the recording threads are touched: a thread already at
+/// `HIGHEST` or above (the render thread) is left as it is, and nothing is
+/// ever lowered below where it was.
+///
+/// `1` (or `on`) raises them for the run; `ab` switches the setting at
+/// every frame-rate line of the log, which then says which way the frames
+/// above it ran, for an A/B measurement in one run; unset, `0` or anything
+/// else leaves every thread as the title made it.
+///
+/// The `ab` switch is lazy per thread, like the raise itself: a thread
+/// follows at its next list reset, so one that stops recording while
+/// raised stays at `HIGHEST` into the next (`off`) segment until it next
+/// resets a list. The segments are therefore not perfectly clean — a
+/// thread that went quiet mid-segment carries its raised priority over
+/// the boundary — and an `ab` table should be read with that in mind
+/// (the same caveat #3751 documented for its off windows).
+///
+/// Off Windows this is a silent no-op: the setting is never read there
+/// ([`crate::perf_flags::opt_record_priority`] reports 0), so no thread is
+/// raised, named or logged.
+fn recording_priority() {
+    let mode = crate::perf_flags::opt_record_priority();
+    if mode == 0 {
+        return;
+    }
+    let want = record_priority_wanted(mode, RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed));
+    #[cfg(not(windows))]
+    let _ = want;
+    #[cfg(windows)]
+    {
+        use std::cell::Cell;
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY,
+            THREAD_PRIORITY_HIGHEST,
+        };
+        /// Not looked at yet.
+        const UNSEEN: i32 = i32::MIN;
+        /// At `HIGHEST` or above already, or its priority unreadable: left
+        /// as it is for the run.
+        const LEFT: i32 = i32::MAX;
+        thread_local! {
+            /// `UNSEEN`, `LEFT`, or the priority the thread had when it was
+            /// raised.
+            static RAISED_FROM: Cell<i32> = const { Cell::new(UNSEEN) };
+            /// Whether this thread was named in the log yet.
+            static NAMED: Cell<bool> = const { Cell::new(false) };
+        }
+        RAISED_FROM.with(|from| {
+            let was = from.get();
+            if was == LEFT || (!want && was == UNSEEN) {
+                return;
+            }
+            // SAFETY: the pseudo-handle of this thread.
+            unsafe {
+                let thread = GetCurrentThread();
+                if want && was == UNSEEN {
+                    // `THREAD_PRIORITY_ERROR_RETURN` is i32::MAX: left alone.
+                    let now = GetThreadPriority(thread);
+                    let raised = now < THREAD_PRIORITY_HIGHEST.0
+                        && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST).is_ok();
+                    from.set(if raised { now } else { LEFT });
+                    // Once a thread (eight at most): which threads these
+                    // are, for a trace of the scheduler beside the log.
+                    if !NAMED.with(|n| n.replace(true)) {
+                        tracing::info!(
+                            thread = GetCurrentThreadId(),
+                            priority = now,
+                            "recording threads: a thread that records the title's lists {}",
+                            if raised { "raised to HIGHEST" } else { "left as it is" },
+                        );
+                    }
+                } else if !want && was != UNSEEN && SetThreadPriority(thread, THREAD_PRIORITY(was)).is_ok() {
+                    from.set(UNSEEN);
+                }
+            }
+        });
+    }
+}
+
+/// `LARP_OPT_RECORD_PRIORITY=ab`: whether the recording threads run raised
+/// until the next frame-rate line.
+static RECORD_PRIORITY_PHASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the recording threads are to run raised now ([`recording_priority`]),
+/// for a setting `mode` ([`crate::perf_flags::opt_record_priority`]) at `ab`
+/// phase `phase`. Pure — the caller loads the phase from
+/// `RECORD_PRIORITY_PHASE` — so the tests below pass a phase instead of
+/// mutating shared state and cannot race each other under the parallel
+/// test runner.
+fn record_priority_wanted(mode: u8, phase: bool) -> bool {
+    match mode {
+        0 => false,
+        1 => true,
+        _ => phase,
+    }
+}
+
+#[cfg(test)]
+mod record_priority_tests {
+    use super::record_priority_wanted;
+
+    #[test]
+    fn unset_never_raises() {
+        // The `ab` phase must not leak into a setting that does not ask for it.
+        assert!(!record_priority_wanted(0, false));
+        assert!(!record_priority_wanted(0, true));
+    }
+
+    #[test]
+    fn on_always_raises() {
+        assert!(record_priority_wanted(1, false));
+        assert!(record_priority_wanted(1, true));
+    }
+
+    #[test]
+    fn ab_follows_the_frame_rate_lines() {
+        assert!(!record_priority_wanted(2, false));
+        assert!(record_priority_wanted(2, true));
+    }
+
+    /// Off Windows the setting is inert end to end: the read seams report 0
+    /// without reading it, `record_priority_wanted` is false at both `ab`
+    /// phases, and `record_priority_line()` returns before it can flip
+    /// `RECORD_PRIORITY_PHASE`. With the setting unset the inert and the
+    /// live paths would look alike anyway (mode 0 either way); this pins the
+    /// gate so a later change cannot make the mode nonzero off Windows, or
+    /// let the line flip the phase unconditionally.
+    #[cfg(not(windows))]
+    #[test]
+    fn inert_off_windows() {
+        assert_eq!(crate::perf_flags::opt_record_priority(), 0);
+        assert_eq!(crate::perf_flags::record_priority_if_read(), 0);
+        assert!(!record_priority_wanted(0, false));
+        assert!(!record_priority_wanted(0, true));
+        super::record_priority_line();
+        assert!(
+            super::RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed),
+            "the `ab` phase starts raised; an inert line must leave it"
+        );
+    }
+}
+
+/// At each frame-rate line of the log: with `LARP_OPT_RECORD_PRIORITY=ab`,
+/// says how the recording threads ran over its frames and switches for the
+/// next ones (each thread follows at its next list reset). Off Windows the
+/// mode is always 0, so this never switches and never says anything.
+pub(crate) fn record_priority_line() {
+    if crate::perf_flags::record_priority_if_read() != 2 {
+        return;
+    }
+    let was = RECORD_PRIORITY_PHASE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(
+        "recording threads (LARP_OPT_RECORD_PRIORITY=ab): {} over the frames of the line above, {} from now",
+        if was { "raised" } else { "as the title made them" },
+        if was { "as the title made them" } else { "raised" },
+    );
 }
 
 /// A resource barrier as titles pass it: type, flags, then a resource and
@@ -1310,6 +1484,7 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
+    use windows::core::Interface;
     let Some(list) = host_list(this) else {
         return;
     };
@@ -1317,7 +1492,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
     ) {
-        if unlike(dst, src) {
+        if to.as_raw() == from.as_raw() || unlike(dst, src) {
             return;
         }
         // A source the title fills holds what its statements put there
@@ -1356,6 +1531,42 @@ pub(crate) struct CopyLocation {
     resource: This,
     kind: u32,
     footprint: crate::resource::PlacedFootprint,
+}
+
+/// Subresource index encoded in `CopyLocation` when `kind == 0`
+/// (`D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX`).
+fn copy_location_subresource(location: &CopyLocation) -> Option<u32> {
+    (location.kind == 0).then_some(location.footprint.offset as u32)
+}
+
+/// Whether a same-resource, same-subresource copy overlaps itself and must
+/// be skipped. Coordinates are widened before adding extents to avoid u32
+/// wraparound at large texture coordinates.
+fn same_subresource_copy_conflicts(
+    dst_subresource: u32,
+    src_subresource: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    source_box: Option<[u32; 6]>,
+) -> bool {
+    if dst_subresource != src_subresource {
+        return false;
+    }
+    let Some([left, top, front, right, bottom, back]) = source_box else {
+        return true;
+    };
+    if left >= right || top >= bottom || front >= back {
+        return true;
+    }
+    let overlaps_1d = |src_min: u32, src_max: u32, dst_min: u32| -> bool {
+        let extent = u64::from(src_max - src_min);
+        let dst_max = u64::from(dst_min) + extent;
+        u64::from(src_min) < dst_max && u64::from(dst_min) < u64::from(src_max)
+    };
+    overlaps_1d(left, right, x)
+        && overlaps_1d(top, bottom, y)
+        && overlaps_1d(front, back, z)
 }
 
 /// Texture to texture on the GPU; buffer to texture through an upload
@@ -1454,6 +1665,16 @@ extern "system" fn copy_texture_region(
         let Some(texture) = crate::resource::host_resource(src.resource) else {
             return;
         };
+        if to.as_raw() == texture.as_raw()
+            && let (Some(dst_sub), Some(src_sub)) =
+                (copy_location_subresource(&dst), copy_location_subresource(&src))
+        {
+            // SAFETY: a non-null source_box is the title's readable D3D12_BOX.
+            let src_box = unsafe { source_box.as_ref() }.copied();
+            if same_subresource_copy_conflicts(dst_sub, src_sub, x, y, z, src_box) {
+                return;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
@@ -1488,7 +1709,16 @@ extern "system" fn copy_texture_region(
             None => list.note_op(text),
         }
     }
-    const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+    const _: () = {
+        assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+        assert!(
+            std::mem::offset_of!(CopyLocation, footprint)
+                == std::mem::offset_of!(D3D12_TEXTURE_COPY_LOCATION, Anonymous)
+        );
+        assert!(std::mem::offset_of!(crate::resource::PlacedFootprint, offset) == 0);
+        assert!(size_of::<[u32; 6]>() == size_of::<D3D12_BOX>());
+        assert!(std::mem::align_of::<[u32; 6]>() == std::mem::align_of::<D3D12_BOX>());
+    };
     list.note_gpu_work();
     list.bump_indirect_epoch();
     // SAFETY: an open list; both locations in the host's layout, naming
@@ -1863,6 +2093,13 @@ extern "system" fn clear_rtv(
     }
 }
 
+/// Depth (1) and stencil (2) bits accepted by `ClearDepthStencilView`.
+/// Zero clears neither plane and is an invalid D3D12 call.
+fn dsv_clear_flags(flags: u32) -> Option<i32> {
+    let clear = (flags & 3) as i32;
+    (clear != 0).then_some(clear)
+}
+
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
 /// flags: 1 depth, 2 stencil.
 extern "system" fn clear_dsv(
@@ -1876,6 +2113,9 @@ extern "system" fn clear_dsv(
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
+    let Some(clear_flags) = dsv_clear_flags(flags) else {
+        return;
+    };
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
     else {
         return;
@@ -1914,7 +2154,7 @@ extern "system" fn clear_dsv(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, rects)
     };
 }
 
@@ -2075,6 +2315,16 @@ extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
 /// run on the host GPU; their results are plausible values, not measured
 /// ones (time spans come out as the submission's length). The title
 /// resolves none of them.
+/// Checked alignment and bounds test for `ResolveQueryData`.
+/// The destination offset is 8-byte aligned and the full result range fits.
+fn resolve_range_fits(offset: u64, count: u64, element_bytes: u64, size: u64) -> bool {
+    offset.is_multiple_of(8)
+        && count
+            .checked_mul(element_bytes)
+            .and_then(|bytes| offset.checked_add(bytes))
+            .is_some_and(|end| end <= size)
+}
+
 extern "system" fn resolve_queries(
     this: This,
     heap: This,
@@ -2090,7 +2340,7 @@ extern "system" fn resolve_queries(
         return;
     };
     if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
-        if offset + at.len() as u64 * 8 > size {
+        if !resolve_range_fits(offset, at.len() as u64, 8, size) {
             return;
         }
         if let Some(list) = host_list(this) {
@@ -2110,7 +2360,7 @@ extern "system" fn resolve_queries(
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),
     };
-    if offset + u64::from(count) * bytes > size {
+    if !resolve_range_fits(offset, u64::from(count), bytes, size) {
         return;
     }
     for i in 0..u64::from(count) {
@@ -3050,3 +3300,66 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 #[cfg(test)]
 mod wait_tests;
+
+
+
+
+#[cfg(test)]
+mod spec_guard_tests {
+    use super::{dsv_clear_flags, resolve_range_fits, same_subresource_copy_conflicts};
+
+    #[test]
+    fn same_subresource_copy_conflicts_respects_boxes_and_axes() {
+        assert!(!same_subresource_copy_conflicts(1, 0, 0, 0, 0, None));
+        assert!(!same_subresource_copy_conflicts(1, 0, 0, 0, 0, Some([0, 0, 0, 64, 64, 1])));
+
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 0, None));
+        assert!(same_subresource_copy_conflicts(0, 0, 64, 0, 0, None));
+        assert!(same_subresource_copy_conflicts(0, 0, 64, 0, 0, Some([0, 0, 0, 0, 16, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 64, 0, 0, Some([8, 0, 0, 4, 16, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 64, 0, Some([0, 16, 0, 16, 16, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 1, Some([0, 0, 2, 16, 16, 1])));
+
+        assert!(!same_subresource_copy_conflicts(0, 0, 64, 0, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(!same_subresource_copy_conflicts(0, 0, 0, 64, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(!same_subresource_copy_conflicts(0, 0, 0, 0, 1, Some([0, 0, 0, 64, 64, 1])));
+        assert!(!same_subresource_copy_conflicts(0, 0, 0, 0, 0, Some([64, 0, 0, 128, 64, 1])));
+
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 32, 32, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 0, Some([32, 32, 0, 96, 96, 1])));
+
+        // Widened end coordinates must not wrap at u32::MAX.
+        assert!(!same_subresource_copy_conflicts(
+            0, 0, u32::MAX - 2, 0, 0, Some([0, 0, 0, 8, 1, 1])
+        ));
+        assert!(same_subresource_copy_conflicts(
+            0, 0, u32::MAX - 4, 0, 0, Some([u32::MAX - 8, 0, 0, u32::MAX, 1, 1])
+        ));
+    }
+
+    #[test]
+    fn dsv_clear_flags_rejects_zero_and_keeps_only_depth_stencil_bits() {
+        assert_eq!(dsv_clear_flags(0), None);
+        assert_eq!(dsv_clear_flags(0x8000_0000), None);
+        assert_eq!(dsv_clear_flags(0xFFFF_FFFC), None);
+        assert_eq!(dsv_clear_flags(1), Some(1));
+        assert_eq!(dsv_clear_flags(2), Some(2));
+        assert_eq!(dsv_clear_flags(3), Some(3));
+        assert_eq!(dsv_clear_flags(0xFFFF_FFFF), Some(3));
+    }
+
+    #[test]
+    fn resolve_range_fits_rejects_unaligned_overflow_and_out_of_bounds() {
+        assert!(resolve_range_fits(0, 4, 8, 32));
+        assert!(resolve_range_fits(16, 2, 8, 32));
+        assert!(resolve_range_fits(0, 1, 88, 88));
+        assert!(resolve_range_fits(8, 0, 8, 8));
+        assert!(!resolve_range_fits(4, 1, 8, 32));
+        assert!(!resolve_range_fits(1, 1, 8, 32));
+        assert!(!resolve_range_fits(7, 1, 8, 32));
+        assert!(!resolve_range_fits(24, 2, 8, 32));
+        assert!(!resolve_range_fits(u64::MAX - 7, 1, 8, u64::MAX));
+        assert!(!resolve_range_fits(0, u64::MAX, 88, u64::MAX));
+    }
+}

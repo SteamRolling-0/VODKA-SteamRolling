@@ -370,10 +370,10 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
-/// The exact raw-address write path is opt-in until its workload behaviour
-/// has been validated in-game. Unset keeps the established conservative path.
-/// Per-entry table UAV write tracking stays opt-in until workload
-/// validation. Any incomplete or dynamic table analysis keeps broad fallback.
+/// Use precise write tracking automatically when shader analysis proves the
+/// relevant footprint complete. Unknown, replaced, unresolved, dynamic or
+/// otherwise incomplete cases retain their existing conservative fallback.
+/// Set an individual LARP_PRECISE_* variable to 0 to force broad tracking.
 fn precise_table_uav_writes_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -381,7 +381,7 @@ fn precise_table_uav_writes_enabled() -> bool {
         let enabled = parse_precise_memory_writes(value.as_deref());
         tracing::info!(
             enabled,
-            "perf: precise table UAV write entries (LARP_PRECISE_TABLE_UAV_WRITES, default off)"
+            "perf: precise table UAV write entries (LARP_PRECISE_TABLE_UAV_WRITES, default auto)"
         );
         enabled
     })
@@ -394,7 +394,7 @@ fn precise_root_uav_writes_enabled() -> bool {
         let enabled = parse_precise_memory_writes(value.as_deref());
         tracing::info!(
             enabled,
-            "perf: precise root UAV write slots (LARP_PRECISE_ROOT_UAV_WRITES, default off)"
+            "perf: precise root UAV write slots (LARP_PRECISE_ROOT_UAV_WRITES, default auto)"
         );
         enabled
     })
@@ -407,19 +407,22 @@ fn precise_memory_writes_enabled() -> bool {
         let enabled = parse_precise_memory_writes(value.as_deref());
         tracing::info!(
             enabled,
-            "perf: precise static raw-address write ranges (LARP_PRECISE_MEMORY_WRITES, default off)"
+            "perf: precise static raw-address write ranges (LARP_PRECISE_MEMORY_WRITES, default auto)"
         );
         enabled
     })
 }
 
 fn parse_precise_memory_writes(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
-        matches!(
+    match value {
+        // Analysis completeness gates each optimisation at the call site, so
+        // absence means automatic use of only the proven-safe cases.
+        None => true,
+        Some(value) => matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "1" | "on" | "true" | "yes"
-        )
-    })
+        ),
+    }
 }
 
 /// Sorts and coalesces absolute write spans in place.
@@ -454,9 +457,13 @@ mod exact_write_range_tests {
 
     #[test]
     fn precise_write_path_requires_explicit_opt_in() {
-        assert!(!parse_precise_memory_writes(None));
+        // Complete shader analyses use precise tracking by default.
+        assert!(parse_precise_memory_writes(None));
+        // Each setting remains independently force-disableable for diagnosis.
         assert!(!parse_precise_memory_writes(Some("0")));
         assert!(!parse_precise_memory_writes(Some("off")));
+        assert!(!parse_precise_memory_writes(Some("false")));
+        assert!(!parse_precise_memory_writes(Some("no")));
         assert!(!parse_precise_memory_writes(Some("invalid")));
         assert!(parse_precise_memory_writes(Some("1")));
         assert!(parse_precise_memory_writes(Some("on")));
@@ -5011,6 +5018,11 @@ impl State {
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         for (n, &index) in slots.iter().enumerate() {
+            // An in-flight list may still pick this buffer view by its old
+            // index. Keep the prior pick until slotfree returns the slot.
+            if host.buffer_slot_held(index) {
+                continue;
+            }
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -5027,6 +5039,11 @@ impl State {
                 Some(crate::descriptor::host::Mirrored::Resolved(view)) => (view, false),
                 None => (None, false),
             };
+            // The slot may have been freed after the early test above. Its
+            // locked making leaves it untouched; preserve the previous pick.
+            if view.is_none() && host.buffer_slot_held(index) {
+                continue;
+            }
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).

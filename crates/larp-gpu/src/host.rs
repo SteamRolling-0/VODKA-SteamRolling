@@ -4357,10 +4357,10 @@ struct CardPlan {
     check: Option<ID3D12CommandList>,
     /// The copies whose card side was brought up to date, alive until the
     /// submission has run.
-    _synced: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    _synced: smallvec::SmallVec<[std::sync::Arc<crate::shadow::Shadow>; 4]>,
     /// The lists of ours the plan recorded (whether the compare, the
     /// list), given back by `Host::card_done`.
-    lists: Vec<(bool, Prelude)>,
+    lists: smallvec::SmallVec<[(bool, Prelude); 2]>,
     /// With [`late`], the number of this plan's send of changed ranges
     /// (`QUEUE_ORDER`); else 0.
     sent_as: u64,
@@ -4727,6 +4727,131 @@ pub(crate) type FastHash = std::hash::BuildHasherDefault<crate::descriptor::stag
 pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
 pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
 
+/// A set for the common small upload batches. It keeps up to N keys inline
+/// and switches to the existing fast-hashed set only when the batch grows.
+pub(crate) struct InlineSet<T> {
+    inline: smallvec::SmallVec<[T; 8]>,
+    overflow: Option<FastSet<T>>,
+}
+
+impl<T> Default for InlineSet<T> {
+    fn default() -> Self {
+        Self { inline: smallvec::SmallVec::new(), overflow: None }
+    }
+}
+
+impl<T: Copy + Eq + std::hash::Hash> InlineSet<T> {
+    pub(crate) fn insert(&mut self, value: T) -> bool {
+        if let Some(set) = self.overflow.as_mut() {
+            return set.insert(value);
+        }
+        if self.inline.contains(&value) {
+            return false;
+        }
+        if self.inline.len() < 8 {
+            self.inline.push(value);
+            return true;
+        }
+
+        let mut set = FastSet::default();
+        set.extend(self.inline.iter().copied());
+        let inserted = set.insert(value);
+        self.overflow = Some(set);
+        inserted
+    }
+}
+
+/// An index for the common small mip batches. The small linear case avoids
+/// allocating a hash table; larger batches promote to the existing fast map.
+pub(crate) struct InlineMap<K, V> {
+    inline: smallvec::SmallVec<[(K, V); 8]>,
+    overflow: Option<FastMap<K, V>>,
+}
+
+impl<K, V> Default for InlineMap<K, V> {
+    fn default() -> Self {
+        Self { inline: smallvec::SmallVec::new(), overflow: None }
+    }
+}
+
+impl<K: Copy + Eq + std::hash::Hash, V: Copy> InlineMap<K, V> {
+    pub(crate) fn get(&self, key: &K) -> Option<&V> {
+        if let Some(map) = &self.overflow {
+            return map.get(key);
+        }
+        self.inline.iter().find_map(|(stored, value)| (stored == key).then_some(value))
+    }
+
+    pub(crate) fn insert(&mut self, key: K, value: V) {
+        if let Some(map) = self.overflow.as_mut() {
+            map.insert(key, value);
+            return;
+        }
+        if let Some((_, stored)) = self.inline.iter_mut().find(|(stored, _)| *stored == key) {
+            *stored = value;
+            return;
+        }
+        if self.inline.len() < 8 {
+            self.inline.push((key, value));
+            return;
+        }
+
+        let mut map = FastMap::default();
+        map.extend(self.inline.iter().copied());
+        map.insert(key, value);
+        self.overflow = Some(map);
+    }
+}
+
+#[cfg(test)]
+mod inline_map_tests {
+    use super::InlineMap;
+
+    #[test]
+    fn small_index_stays_inline_and_promotes_without_changing_lookup() {
+        let mut index = InlineMap::<usize, usize>::default();
+        for key in 0..8 {
+            index.insert(key, key * 10);
+        }
+        assert!(index.overflow.is_none());
+        assert_eq!(index.get(&5), Some(&50));
+
+        index.insert(5, 55);
+        assert_eq!(index.get(&5), Some(&55));
+
+        index.insert(8, 80);
+        assert!(index.overflow.is_some());
+        assert_eq!(index.get(&0), Some(&0));
+        assert_eq!(index.get(&5), Some(&55));
+        assert_eq!(index.get(&8), Some(&80));
+        assert_eq!(index.get(&9), None);
+
+        index.insert(5, 500);
+        assert_eq!(index.get(&5), Some(&500));
+    }
+}
+
+
+#[cfg(test)]
+mod inline_set_tests {
+    use super::InlineSet;
+
+    #[test]
+    fn small_batches_stay_inline_and_large_batches_preserve_set_semantics() {
+        let mut seen = InlineSet::<usize>::default();
+        for value in [10, 20, 30, 40, 50, 60, 70, 80] {
+            assert!(seen.insert(value));
+        }
+        assert!(seen.overflow.is_none(), "eight entries remain inline");
+        assert!(!seen.insert(10), "duplicates are rejected while inline");
+
+        assert!(seen.insert(90), "the ninth entry promotes to the hashed set");
+        assert!(seen.overflow.is_some());
+        assert!(!seen.insert(20), "existing values stay deduplicated after promotion");
+        assert!(seen.insert(100));
+    }
+}
+
 /// Emptied for the next use, with its capacity kept up to [`KEEP_BYTES`].
 /// The elements are dropped in the same order either way.
 pub(crate) trait Reuse {
@@ -5038,8 +5163,23 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 const LATE_MOST: usize = 256;
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
-/// (address, end).
-type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
+/// (address, end). Keep the common small list inline; spilled storage remains
+/// owned by the transferable batch and can be recycled on the relay thread.
+type DeclaredRanges = smallvec::SmallVec<[(usize, usize); 4]>;
+type Declared = (std::sync::Arc<crate::shadow::Shadow>, DeclaredRanges);
+
+/// Sorts and coalesces declared ranges in place without converting the
+/// transferable inline/spilled payload back into a heap Vec.
+fn join_declared_ranges(ranges: &mut DeclaredRanges) {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, prev| {
+        if next.0 > prev.1 {
+            return false;
+        }
+        prev.1 = prev.1.max(next.1);
+        true
+    });
+}
 type RelayCardPiece = (std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64);
 type RelayInflightPiece = (std::sync::Arc<crate::shadow::Shadow>, usize, usize, usize, u64);
 
@@ -5049,7 +5189,7 @@ type RelayInflightPiece = (std::sync::Arc<crate::shadow::Shadow>, usize, usize, 
 struct RelayLandScratch {
     back: Vec<Declared>,
     back_index: FastMap<usize, usize>,
-    back_ranges: Vec<Vec<(usize, usize)>>,
+    back_ranges: Vec<DeclaredRanges>,
     landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
     ranges: Vec<(usize, usize)>,
     copy_ranges: Vec<(usize, usize, usize)>,
@@ -5157,8 +5297,8 @@ fn relay_land_scratch_bounds_retained_capacities() {
     scratch.inflight_newer.reserve(8193);
     scratch.inflight_outside.reserve(8193);
     scratch.title.reserve((4 << 20) + 1);
-    scratch.back_ranges.push(Vec::with_capacity(128));
-    scratch.back_ranges.push(Vec::with_capacity(1025));
+    scratch.back_ranges.push(DeclaredRanges::with_capacity(128));
+    scratch.back_ranges.push(DeclaredRanges::with_capacity(1025));
 
     scratch.trim();
 
@@ -5190,8 +5330,12 @@ thread_local! {
 /// to the copy's refreshes until the submission lands, with nothing put
 /// back into title memory from them (the other copy's own flight puts the
 /// same bytes there). Until then they count as that other copy's writes
-/// in the air.
-type Closed = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>, std::sync::Arc<crate::shadow::Shadow>);
+/// in the air. Commonly one or two spans fit inline and travel with
+/// the fence-owned submission record without a separate allocation.
+type Closed = (std::sync::Arc<crate::shadow::Shadow>, DeclaredRanges, std::sync::Arc<crate::shadow::Shadow>);
+type ClosedBatch = smallvec::SmallVec<[Closed; 2]>;
+type SubmissionBacks = smallvec::SmallVec<[(usize, usize); 4]>;
+type SubmissionWrites = smallvec::SmallVec<[(usize, crate::queue::Written, usize, u64); 2]>;
 
 /// What flights' [`Closed`] ranges add to the line: (address, end) and
 /// (owner, address, end), the owner the copy the bytes came from.
@@ -5227,7 +5371,9 @@ fn closed_in_line(closed: &[Closed]) -> impl Iterator<Item = (usize, usize, usiz
 /// still in the air declared it is said (`crate::shadow::RACE` 0), and
 /// ranges that were released twice are counted (1) either way.
 fn release(flight: &Flight) {
-    let mut all: Vec<Declared> = flight.back.clone();
+    // Most flights touch only a handful of host copies. Clone their small
+    // declared batches inline, spilling only for larger flights.
+    let mut all: smallvec::SmallVec<[Declared; 4]> = flight.back.iter().cloned().collect();
     for (shadow, ranges, _) in &flight.closed {
         match all.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
             Some((_, list)) => {
@@ -5240,7 +5386,7 @@ fn release(flight: &Flight) {
                     }
                 }
             }
-            None => all.push((shadow.clone(), ranges.clone())),
+            None => all.push((shadow.clone(), ranges.clone().into())),
         }
     }
     for (shadow, ranges) in &all {
@@ -5248,7 +5394,7 @@ fn release(flight: &Flight) {
     }
     #[cfg(feature = "diagnostics")]
     {
-        let open: Vec<(&std::sync::Arc<crate::shadow::Shadow>, (usize, usize))> = all
+        let open: smallvec::SmallVec<[(&std::sync::Arc<crate::shadow::Shadow>, (usize, usize)); 8]> = all
             .iter()
             .flat_map(|(shadow, ranges)| ranges.iter().map(move |&range| (shadow, range)))
             .filter(|(shadow, range)| !shadow.holds(*range))
@@ -5287,14 +5433,14 @@ struct Sent {
     card: Option<CardPlan>,
     back: Vec<Declared>,
     /// Ranges its card copies wrote from other copies ([`Closed`]).
-    closed: Vec<Closed>,
+    closed: ClosedBatch,
     /// Title memory ranges written by its texture read-backs on landing.
-    backs: Vec<(usize, usize)>,
+    backs: SubmissionBacks,
     /// Its bottom-of-pipe writes: address, what, bytes, and the value of
     /// its host queue's fence signalled behind the list that holds the
     /// write (at most `fence`: a list that ends at a write a queue may wait
     /// for ends a group of the submission's lists, [`Host::submit`]).
-    writes: Vec<(usize, crate::queue::Written, usize, u64)>,
+    writes: SubmissionWrites,
     /// What its lists touch, for the other host queue's work sent while
     /// it may run.
     touch: Option<FlightTouch>,
@@ -5317,8 +5463,8 @@ struct Flight {
     order: Vec<usize>,
     card: Option<CardPlan>,
     back: Vec<Declared>,
-    closed: Vec<Closed>,
-    backs: Vec<(usize, usize)>,
+    closed: ClosedBatch,
+    backs: SubmissionBacks,
     /// As [`Sent`]'s.
     touch: Option<FlightTouch>,
     /// As [`Sent`]'s, landed with its lists.
@@ -7609,10 +7755,43 @@ fn late_line(frames: f64) {
     }
 }
 
+/// Builder-side hash tables for declared shader-write ranges. The range
+/// output itself remains an ordinary Vec because late submissions transfer it
+/// to the landing/relay thread with their fence-owned Sent record.
+#[derive(Default)]
+struct DeclaredWriteScratch {
+    by_shadow: FastMap<usize, usize>,
+    seen: FastSet<(usize, usize, usize)>,
+}
+
+impl DeclaredWriteScratch {
+    fn retained_bytes(&self) -> usize {
+        self.by_shadow.capacity().saturating_mul(std::mem::size_of::<(usize, usize)>())
+            .saturating_add(self.seen.capacity().saturating_mul(std::mem::size_of::<(usize, usize, usize)>()))
+    }
+
+    fn trim(&mut self) {
+        if self.by_shadow.capacity() > 4096 {
+            self.by_shadow = FastMap::default();
+        }
+        if self.seen.capacity() > 8192 {
+            self.seen = FastSet::default();
+        }
+        if self.retained_bytes() > (1 << 20) {
+            *self = Self::default();
+        }
+    }
+}
+
+thread_local! {
+    static DECLARED_WRITE_SCRATCH: std::cell::RefCell<DeclaredWriteScratch> =
+        std::cell::RefCell::new(DeclaredWriteScratch::default());
+}
+
 /// Appends `range` to the slot for `key` in `out`, creating the slot via
 /// `make` on first sight and deduplicating identical ranges within it.
 fn push_declared_range<T>(
-    out: &mut Vec<(T, Vec<(usize, usize)>)>,
+    out: &mut Vec<(T, DeclaredRanges)>,
     by_key: &mut FastMap<usize, usize>,
     seen: &mut FastSet<(usize, usize, usize)>,
     key: usize,
@@ -7624,7 +7803,7 @@ fn push_declared_range<T>(
     } else {
         let idx = out.len();
         by_key.insert(key, idx);
-        out.push((make(), Vec::new()));
+        out.push((make(), DeclaredRanges::new()));
         idx
     };
     // Preserve first-seen ordering while avoiding a linear scan of every
@@ -7637,14 +7816,15 @@ fn push_declared_range<T>(
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
 /// One list's lock at a time: a submission may name a list twice.
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
+    let mut scratch = DECLARED_WRITE_SCRATCH.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    scratch.by_shadow.clear();
+    scratch.seen.clear();
     let mut back: Vec<Declared> = Vec::new();
-    let mut by_shadow: FastMap<usize, usize> = FastMap::default();
-    let mut seen: FastSet<(usize, usize, usize)> = FastSet::default();
     let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
         push_declared_range(
             &mut back,
-            &mut by_shadow,
-            &mut seen,
+            &mut scratch.by_shadow,
+            &mut scratch.seen,
             std::sync::Arc::as_ptr(shadow) as usize,
             || shadow.clone(),
             (address, address + len),
@@ -7663,6 +7843,14 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
             }
         }
     }
+    drop(add);
+    scratch.trim();
+    DECLARED_WRITE_SCRATCH.with(|slot| {
+        let mut spare = slot.borrow_mut();
+        if scratch.retained_bytes() > spare.retained_bytes() {
+            *spare = scratch;
+        }
+    });
     back
 }
 
@@ -7717,6 +7905,13 @@ struct HandBackScratch {
     failed: Vec<(usize, usize)>,
 }
 
+fn clear_and_trim_scratch<T>(items: &mut Vec<T>, capacity_limit: usize) {
+    items.clear();
+    if items.capacity() > capacity_limit {
+        *items = Vec::new();
+    }
+}
+
 fn hand_back(back: &[Declared]) {
     let _zone = larp_tracy::zone!("hand back what shaders wrote");
     // Every range first (the pieces that differ, found on several threads),
@@ -7762,9 +7957,14 @@ fn hand_back(back: &[Declared]) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(*from, to - from, written);
         }
-        // Keep the vector capacity, but release the shadow references before
-        // this submission finishes its copy-back phase.
-        work.clear();
+        // Release shadow references and bound scratch retained by this
+        // long-lived submission thread after unusually large copy-back bursts.
+        clear_and_trim_scratch(work, 4096);
+        clear_and_trim_scratch(sorted, 4096);
+        clear_and_trim_scratch(spans, 4096);
+        clear_and_trim_scratch(title, 4 << 20);
+        clear_and_trim_scratch(runs, 16384);
+        clear_and_trim_scratch(failed, 16384);
     });
     for (shadow, declared) in back {
         shadow.copy_back_done(declared);
@@ -8802,20 +9002,24 @@ impl Host {
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
-    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained, coalesce: Option<&mut PreludeSends>) {
+    fn texture_drain(&self, number: u64, mut drained: crate::texevents::Drained, coalesce: Option<&mut PreludeSends>) {
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
-        for (handle, hosted) in drained.unbind {
+        for (handle, hosted) in drained.unbind.drain(..) {
             crate::texevents::linger(handle, hosted, number);
         }
         // Each texture moves once to the copy state and once out of it.
         // A texture with no host copy has no work to record.
-        let mut seen = FastSet::default();
-        let textures: Vec<_> = drained.uploads.iter()
-            .map(|u| &*u.hosted)
-            .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
-            .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
-            .collect();
+        let mut seen = InlineSet::<usize>::default();
+        let mut textures =
+            smallvec::SmallVec::<[(&crate::texevents::Hosted, &ID3D12Resource); 8]>::new();
+        for hosted in drained.uploads.iter().map(|upload| &*upload.hosted) {
+            if seen.insert(std::ptr::from_ref(hosted) as usize)
+                && let Some(texture) = hosted.texture(crate::texevents::Maker::Drain)
+            {
+                textures.push((hosted, texture));
+            }
+        }
         if !textures.is_empty() {
             // These textures may be named by views in heaps, which are
             // not tracked per flight.
@@ -8826,13 +9030,16 @@ impl Host {
             };
             let ahead = coalesce.is_none();
             crate::cardzones::layer(&list, ahead, "layer: texture uploads");
-            let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
-                .iter()
-                .filter(|(h, _)| h.ready())
-                .map(|(_, texture)| transition(texture, read, D3D12_RESOURCE_STATE_COPY_DEST))
-                .collect();
-            let to_read: Vec<D3D12_RESOURCE_BARRIER> =
-                textures.iter().map(|(_, texture)| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read)).collect();
+            let mut to_copy =
+                smallvec::SmallVec::<[D3D12_RESOURCE_BARRIER; 8]>::new();
+            let mut to_read =
+                smallvec::SmallVec::<[D3D12_RESOURCE_BARRIER; 8]>::new();
+            for (hosted, texture) in &textures {
+                if hosted.ready() {
+                    to_copy.push(transition(texture, read, D3D12_RESOURCE_STATE_COPY_DEST));
+                }
+                to_read.push(transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read));
+            }
             // SAFETY: the list's last submission finished; live textures and
             // upload buffers (retired below, held by the drain until then),
             // footprints inside them.
@@ -8887,18 +9094,22 @@ impl Host {
             }
             keep_small(number, (lease, list), Vec::new());
         }
+        // End the borrowed texture list before moving the upload vector into
+        // the retirement path below.
+        drop(textures);
         // Until this submission has finished (it is counted started).
         // Each arena buffer once: uploads share them (larpcity/larp#5399).
         retire_unique_upload_buffers(
-            drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
+            drained.uploads.drain(..).filter_map(|upload| upload.buffer()),
         );
-        for handle in drained.mirrors {
+        for handle in drained.mirrors.drain(..) {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
         }
         // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
-        for handle in drained.remakes {
+        for handle in drained.remakes.drain(..) {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
         }
+        crate::texevents::recycle_drained(drained);
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -8922,6 +9133,7 @@ impl Host {
         crate::mips::submission();
         let ops = crate::mips::take();
         if ops.is_empty() {
+            crate::mips::recycle(ops);
             return;
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
@@ -8931,10 +9143,13 @@ impl Host {
             texture: ID3D12Resource,
             state: D3D12_RESOURCE_STATES,
         }
+        // Inline the common small mip batches; larger batches spill to the
+        // heap without changing ordering or the O(1) pointer-index lookup.
+        type SeenItems = smallvec::SmallVec<[Seen; 8]>;
         // O(1) lookup by Arc pointer address (larpcity #4404) replacing O(N) Arc::ptr_eq scan.
         fn find(
-            seen: &mut Vec<Seen>,
-            seen_idx: &mut FastMap<usize, usize>,
+            seen: &mut SeenItems,
+            seen_idx: &mut InlineMap<usize, usize>,
             hosted: &std::sync::Arc<Hosted>,
         ) -> Option<usize> {
             let key = std::sync::Arc::as_ptr(hosted) as usize;
@@ -8948,7 +9163,12 @@ impl Host {
             seen_idx.insert(key, i);
             Some(i)
         }
-        fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
+        fn move_to(
+            seen: &mut [Seen],
+            i: usize,
+            state: D3D12_RESOURCE_STATES,
+            barriers: &mut smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 8]>,
+        ) {
             if seen[i].state != state {
                 barriers.push(transition(&seen[i].texture, seen[i].state, state));
                 seen[i].state = state;
@@ -8960,11 +9180,11 @@ impl Host {
             fail(format_args!("no host list for the mip handles' copies"));
         };
         crate::cardzones::layer(&list, ahead, "layer: mip handles' copies");
-        let mut seen: Vec<Seen> = Vec::new();
-        let mut seen_idx: FastMap<usize, usize> = FastMap::default();
-        let mut shows = Vec::new();
-        let mut buffers = Vec::new();
-        let mut gpu_holds = Vec::new();
+        let mut seen = SeenItems::new();
+        let mut seen_idx = InlineMap::<usize, usize>::default();
+        let mut shows = smallvec::SmallVec::<[_; 8]>::new();
+        let mut buffers = smallvec::SmallVec::<[_; 8]>::new();
+        let mut gpu_holds = smallvec::SmallVec::<[_; 8]>::new();
         // Pre-resolve every op's texture index once in O(1) so wave-batched
         // barriers can run without re-hashing or re-allocating.
         enum ResolvedOp {
@@ -8972,7 +9192,8 @@ impl Host {
             GpuUpload { op_idx: usize, into: usize },
             Copy { op_idx: usize, from: usize, into: usize },
         }
-        let mut resolved: Vec<ResolvedOp> = Vec::with_capacity(ops.len());
+        let mut resolved =
+            smallvec::SmallVec::<[ResolvedOp; 8]>::with_capacity(ops.len());
         for (op_idx, op) in ops.iter().enumerate() {
             match op {
                 Op::Upload { into, buffer, .. } => {
@@ -9007,15 +9228,22 @@ impl Host {
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                let mut barriers = Vec::new();
-                let mut wave_state: Vec<Option<D3D12_RESOURCE_STATES>> = vec![None; seen.len()];
-                let mut wave_touched: Vec<usize> = Vec::new();
-                let mut wave_ops: Vec<ResolvedOp> = Vec::new();
+                // Reserve once for the maximum number of unique resources
+                // and operations in this batch; wave flushes then reuse capacity.
+                let mut barriers =
+                    smallvec::SmallVec::<[D3D12_RESOURCE_BARRIER; 8]>::with_capacity(seen.len());
+                let mut wave_state =
+                    smallvec::SmallVec::<[Option<D3D12_RESOURCE_STATES>; 8]>::with_capacity(seen.len());
+                wave_state.resize(seen.len(), None);
+                let mut wave_touched =
+                    smallvec::SmallVec::<[usize; 8]>::with_capacity(seen.len());
+                let mut wave_ops =
+                    smallvec::SmallVec::<[ResolvedOp; 8]>::with_capacity(resolved.len());
                 let flush_wave = |seen: &mut [Seen],
                                   wave_state: &mut [Option<D3D12_RESOURCE_STATES>],
-                                  wave_touched: &mut Vec<usize>,
-                                  wave_ops: &mut Vec<ResolvedOp>,
-                                  barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
+                                  wave_touched: &mut smallvec::SmallVec<[usize; 8]>,
+                                  wave_ops: &mut smallvec::SmallVec<[ResolvedOp; 8]>,
+                                  barriers: &mut smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 8]>| {
                     if wave_ops.is_empty() {
                         return;
                     }
@@ -9201,7 +9429,8 @@ impl Host {
             hosted.set_sent(number);
         }
         crate::texevents::handles_sent(&shows);
-        let handles: Vec<u64> = shows.iter().map(|(handle, _)| *handle).collect();
+        let mut handles = smallvec::SmallVec::<[u64; 8]>::new();
+        handles.extend(shows.iter().map(|(handle, _)| *handle));
         // Publish the card reads only after ExecuteCommandLists, including
         // when this prelude is coalesced with a later graphics submission.
         if let Some(batch) = coalesce.as_deref_mut() {
@@ -9233,7 +9462,7 @@ impl Host {
             retire(hold);
         }
         drop(seen);
-        drop(ops);
+        crate::mips::recycle(ops);
         drop(shows);
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
@@ -9250,23 +9479,29 @@ impl Host {
     /// copies every upload in event order, and takes it back.
     fn object_send(&self, number: u64, coalesce: Option<&mut PreludeSends>) {
         let _zone = larp_tracy::zone!("object_send");
-        let uploads = crate::texevents::take_objects();
+        let mut uploads = crate::texevents::take_objects();
         if uploads.is_empty() {
+            crate::texevents::recycle_objects(uploads);
             return;
         }
         let ahead = coalesce.is_none();
         self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize))));
         // Each texture is taken once to the copy layout and once out of it.
-        let mut seen = std::collections::BTreeSet::new();
-        let mut to_copy = Vec::new();
-        let mut back = Vec::new();
-        for u in &uploads {
-            if !seen.insert(std::sync::Arc::as_ptr(&u.host) as usize) {
+        let mut seen = InlineSet::<usize>::default();
+        let mut to_copy =
+            smallvec::SmallVec::<[crate::barriers::Texture; 8]>::new();
+        let mut back =
+            smallvec::SmallVec::<[crate::barriers::Texture; 8]>::new();
+        for upload in &uploads {
+            if !seen.insert(std::sync::Arc::as_ptr(&upload.host) as usize) {
                 continue;
             }
-            let (there, from) = crate::barriers::bracket(&u.host, crate::barriers::ACCESS_COPY_DEST);
-            to_copy.extend(there);
-            back.extend(from);
+            crate::barriers::bracket_into(
+                &upload.host,
+                crate::barriers::ACCESS_COPY_DEST,
+                &mut to_copy,
+                &mut back,
+            );
         }
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
@@ -9339,10 +9574,12 @@ impl Host {
         }
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
-        for u in uploads {
-            retire(u.buffer);
-            retire(u.host);
+        // Move both COM references into retirement before recycling the batch.
+        for upload in uploads.drain(..) {
+            retire(upload.buffer);
+            retire(upload.host);
         }
+        crate::texevents::recycle_objects(uploads);
     }
 
     /// Lists of ours just went to host queue `queue`: the clock's signal
@@ -9567,16 +9804,17 @@ impl Host {
     ) -> Option<CardPlan> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
-        // The ranges this submission's shaders may write, per copy in card memory.
-        let declared: Vec<Declared> =
-            back.iter().filter(|(s, _)| s.carded()).map(|(s, r)| (s.clone(), r.clone())).collect();
+        // Keep the transferable batch as the source of truth. The carded
+        // subset is only visited here, so avoid cloning every Arc/range list
+        // into a temporary Vec before planning the compare.
+        let has_declared = back.iter().any(|(shadow, _)| shadow.carded());
         // The compute flights in the air the sends below go behind
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
         // the queue is held, which the line's lock must not be taken under.
         let air = self
             .flights(crate::queues::COMPUTE, 0, |flights, waited| {
-                let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
+                let live: smallvec::SmallVec<[&_; 4]> = flights.iter().filter(|f| f.0 > waited).collect();
                 let latest = live.last()?.0;
                 let mut named: Option<FastSet<usize>> = Some(FastSet::default());
                 for (_, t) in &live {
@@ -9604,15 +9842,15 @@ impl Host {
         // The submission's copies between host copies ([`copy_late`],
         // [`refresh_late`]).
         let copies = CARD_COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));
-        if declared.is_empty() && dirty.is_empty() && copies.is_empty() {
+        if !has_declared && dirty.is_empty() && copies.is_empty() {
             return None;
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let work = work.as_mut()?;
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
-        let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
-        for (shadow, _) in &declared {
+        let mut whole = smallvec::SmallVec::<[Arc<crate::shadow::Shadow>; 4]>::new();
+        for (shadow, _) in back.iter().filter(|(shadow, _)| shadow.carded()) {
             if shadow.card_make_before(|size| {
                 let before = self.uav_buffer(Pool::Copies, crate::shadow::card_hash_bytes(size))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
@@ -9620,7 +9858,7 @@ impl Host {
             }) {
                 whole.push(shadow.clone());
                 if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                    dirty.push((shadow.clone(), Vec::new()));
+                    dirty.push((shadow.clone(), crate::shadow::CardDirtyRanges::new()));
                 }
             }
         }
@@ -9654,15 +9892,16 @@ impl Host {
         {
             self.flush_prelude_sends(prelude);
         }
-        let mut used: Vec<(bool, Prelude)> = Vec::new();
+        let mut used = smallvec::SmallVec::<[(bool, Prelude); 2]>::new();
         // When both `dirty` and `copies` are non-empty and touch completely
         // disjoint buffers, record `copies` in the same command list as `dirty`
         // (saving a command-list Reset/Close and an ExecuteCommandLists call).
         // When any buffer overlaps, keep `copies` in its own ExecuteCommandLists
         // so D3D12 implicit decay returns every buffer to `COMMON` between them.
         let merge_copies = if !dirty.is_empty() && !copies.is_empty() {
-            let dirty_keys: Vec<usize> = dirty.iter().map(|(s, _)| Arc::as_ptr(s) as usize).collect();
-            let copy_keys: Vec<(usize, usize)> =
+            let dirty_keys: smallvec::SmallVec<[usize; 8]> =
+                dirty.iter().map(|(s, _)| Arc::as_ptr(s) as usize).collect();
+            let copy_keys: smallvec::SmallVec<[(usize, usize); 8]> =
                 copies.iter().map(|c| (Arc::as_ptr(&c.src) as usize, Arc::as_ptr(&c.dst) as usize)).collect();
             shadow_sets_disjoint(&dirty_keys, &copy_keys)
         } else {
@@ -9691,7 +9930,7 @@ impl Host {
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                     };
                     // All copies first, then one barrier, then all passes.
-                    let mut barriers = Vec::new();
+                    let mut barriers = smallvec::SmallVec::<[D3D12_RESOURCE_BARRIER; 4]>::new();
                     for (shadow, ranges) in &dirty {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
@@ -9812,7 +10051,8 @@ impl Host {
             used.push((false, sync));
         }
         // The copies' buffers live until the flight lands.
-        let held: Vec<Arc<crate::shadow::Shadow>> = copies.into_iter().flat_map(|c| [c.src, c.dst]).collect();
+        let held: smallvec::SmallVec<[Arc<crate::shadow::Shadow>; 4]> =
+            copies.into_iter().flat_map(|c| [c.src, c.dst]).collect();
         drop(order);
         let mut plan = CardPlan {
             ranges: Vec::new(),
@@ -9826,8 +10066,9 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
         let mut compares = CardCompares::new(work.taken, work.differs.2);
-        for (shadow, mut ranges) in declared {
-            join_ranges(&mut ranges, []);
+        for (shadow, ranges) in back.iter().filter(|(shadow, _)| shadow.carded()) {
+            let mut ranges = ranges.clone();
+            join_declared_ranges(&mut ranges);
             let owner = plan.ranges.len();
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             for (from, to) in ranges {
@@ -11961,9 +12202,9 @@ impl Host {
                 let mark = marks.first().copied().unwrap_or(fence);
                 self.sends_at.store(mark, Ordering::Release);
             }
-            let mut closed: Vec<Closed> = Vec::new();
-            let mut backs = Vec::new();
-            let mut writes = Vec::new();
+            let mut closed = ClosedBatch::new();
+            let mut backs = SubmissionBacks::new();
+            let mut writes = SubmissionWrites::new();
             let mut group = 0;
             for list in runs {
                 if list.has_dirty(DIRTY_CARD_CLOSED) {
@@ -11978,7 +12219,11 @@ impl Host {
                                     ranges.push(range);
                                 }
                             }
-                            None => closed.push((copy.clone(), vec![range], from.clone())),
+                            None => {
+                                let mut ranges = DeclaredRanges::new();
+                                ranges.push(range);
+                                closed.push((copy.clone(), ranges, from.clone()));
+                            },
                         }
                     }
                 }
@@ -16067,6 +16312,7 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            crate::list::record_priority_line();
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
@@ -18692,6 +18938,34 @@ mod lazy_touch_and_submit_tests {
     }
 
     #[test]
+    fn inline_declared_ranges_merge_overlaps_and_touching_spans() {
+        let mut ranges = DeclaredRanges::new();
+        ranges.extend([
+            (8usize, 12usize),
+            (30, 40),
+            (0, 4),
+            (12, 20),
+            (4, 8),
+        ]);
+        join_declared_ranges(&mut ranges);
+        assert_eq!(ranges.as_slice(), &[(0, 20), (30, 40)]);
+    }
+
+    #[test]
+    fn small_submission_range_payloads_stay_inline() {
+        let mut ranges = DeclaredRanges::new();
+        ranges.extend([(0, 64), (128, 192)]);
+        let mut backs = SubmissionBacks::new();
+        backs.extend([(0, 16), (32, 64)]);
+        let writes = SubmissionWrites::new();
+        let closed = ClosedBatch::new();
+        assert!(closed.capacity() >= 2 && closed.is_empty());
+        assert!(ranges.capacity() >= 4 && ranges.len() == 2);
+        assert!(backs.capacity() >= 4 && backs.len() == 2);
+        assert!(writes.capacity() >= 2 && writes.is_empty());
+    }
+
+    #[test]
     fn declared_writes_dedup_matches_linear_reference() {
         let fixed = [
             (0x100usize, (0usize, 64usize)),
@@ -18703,7 +18977,7 @@ mod lazy_touch_and_submit_tests {
             (0x200, (512, 640)),
             (0x100, (256, 512)),
         ];
-        let mut fast: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+        let mut fast: Vec<(usize, DeclaredRanges)> = Vec::new();
         let mut by_key: FastMap<usize, usize> = FastMap::default();
         let mut seen: FastSet<(usize, usize, usize)> = FastSet::default();
         let mut linear: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
@@ -18711,7 +18985,13 @@ mod lazy_touch_and_submit_tests {
             push_declared_range(&mut fast, &mut by_key, &mut seen, key, || key, range);
             linear_push_declared(&mut linear, key, range);
         }
-        assert_eq!(fast, linear);
+        let normalised = fast
+            .iter()
+            .map(|(key, ranges)| (*key, ranges.iter().copied().collect::<Vec<_>>()))
+            .collect::<Vec<_>>();
+        assert_eq!(normalised, linear);
+        assert!(fast.iter().all(|(_, ranges)| ranges.capacity() <= 4),
+            "the fixed common case should stay inline");
 
         let mut seed: u64 = 0x5EED_CAFE_BABE_1234;
         let mut next = || -> usize {
@@ -18720,7 +19000,7 @@ mod lazy_touch_and_submit_tests {
             seed ^= seed << 17;
             seed as usize
         };
-        let mut fast_fuzz: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+        let mut fast_fuzz: Vec<(usize, DeclaredRanges)> = Vec::new();
         let mut by_key_fuzz: FastMap<usize, usize> = FastMap::default();
         let mut seen_fuzz: FastSet<(usize, usize, usize)> = FastSet::default();
         let mut linear_fuzz: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
@@ -18732,7 +19012,13 @@ mod lazy_touch_and_submit_tests {
             push_declared_range(&mut fast_fuzz, &mut by_key_fuzz, &mut seen_fuzz, key, || key, range);
             linear_push_declared(&mut linear_fuzz, key, range);
         }
-        assert_eq!(fast_fuzz, linear_fuzz);
+        let normalised_fuzz = fast_fuzz
+            .iter()
+            .map(|(key, ranges)| (*key, ranges.iter().copied().collect::<Vec<_>>()))
+            .collect::<Vec<_>>();
+        assert_eq!(normalised_fuzz, linear_fuzz);
+        assert!(fast_fuzz.iter().any(|(_, ranges)| ranges.capacity() > 4),
+            "the fuzz case should exercise spilled range storage");
     }
 
     #[test]
@@ -19095,3 +19381,25 @@ mod gpu_write_range_tests {
         assert_eq!(merge_gpu_write_range((0, 1), (usize::MAX - 2, 4)), None);
     }
 }
+
+
+#[cfg(test)]
+mod hand_back_scratch_tests {
+    use super::clear_and_trim_scratch;
+
+    #[test]
+    fn scratch_clear_keeps_normal_capacity_and_releases_exceptional_capacity() {
+        let mut ordinary = Vec::with_capacity(8);
+        ordinary.extend([1u32, 2, 3]);
+        clear_and_trim_scratch(&mut ordinary, 8);
+        assert!(ordinary.is_empty());
+        assert_eq!(ordinary.capacity(), 8, "normal working capacity stays reusable");
+
+        let mut exceptional = Vec::with_capacity(32);
+        exceptional.extend([1u32, 2, 3]);
+        clear_and_trim_scratch(&mut exceptional, 8);
+        assert!(exceptional.is_empty());
+        assert_eq!(exceptional.capacity(), 0, "one exceptional burst does not pin memory");
+    }
+}
+

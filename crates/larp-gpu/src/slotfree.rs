@@ -38,9 +38,11 @@
 //!
 //! The same wait keeps the host slot: a slot freed while it showed a texture
 //! of `crate::texevents`' registry keeps showing it while the slot waits here
-//! (`crate::texevents::freed_held`), for the lists above, which may run up to
-//! the push. Just before the push [`send`] ends that hold, and the host slot
-//! is made from its record, null (`crate::texevents::slot_returning`): after
+//! (`crate::texevents::freed_held`), and a freed buffer-view slot keeps its
+//! descriptor, stride and buffer pick until the hold ends
+//! (`crate::descriptor::view_slot_freeing`). Just before the push [`send`]
+//! ends those holds: texture slots are made from their records, and held
+//! buffer slots are queued for the next heap pass (`crate::descriptor::view_slot_returning`): after
 //! the push the pool may give the slot to a view on any thread at once, and
 //! that view's making must find the hold over. So no record is ever written
 //! in a slot whose hold stands, and one clock, this module's, ends both.

@@ -3218,14 +3218,38 @@ fn collect_slots_showing<T>(
     out
 }
 
+/// Same ordered lookup as `collect_slots_showing`, using inline sets and
+/// output for the common small mip-handle batch and spilling on larger sets.
+fn collect_slots_showing_inline<T>(
+    addresses: &[u64],
+    by_address: &BTreeMap<u64, Vec<(u64, T)>>,
+) -> smallvec::SmallVec<[u64; 8]> {
+    let mut seen_addrs = crate::host::InlineSet::<u64>::default();
+    let mut seen_slots = crate::host::InlineSet::<u64>::default();
+    let mut out = smallvec::SmallVec::<[u64; 8]>::new();
+    for &address in addresses {
+        if !seen_addrs.insert(address) {
+            continue;
+        }
+        if let Some(entries) = by_address.get(&address) {
+            for &(slot, _) in entries {
+                if seen_slots.insert(slot) {
+                    out.push(slot);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// All distinct title slots whose host slot shows a texture at any of
 /// `addresses` (a mip handle's, `crate::mips`), gathered under one registry
 /// lock (larpcity/larp#5399).
-pub(crate) fn slots_showing_batch(addresses: &[u64]) -> Vec<u64> {
+pub(crate) fn slots_showing_batch(addresses: &[u64]) -> smallvec::SmallVec<[u64; 8]> {
     if addresses.is_empty() {
-        return Vec::new();
+        return smallvec::SmallVec::new();
     }
-    with_registry(|r| collect_slots_showing(addresses, &r.by_address))
+    with_registry(|r| collect_slots_showing_inline(addresses, &r.by_address))
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
@@ -4196,12 +4220,73 @@ fn fed_check(resource: crate::object::This) {
 // drain do not need the registry upload queue or its arena lock.
 static OBJECT_UPLOADS: Mutex<Vec<ObjectUpload>> = Mutex::new(Vec::new());
 
+/// Keep the common object-upload queue allocation between drains, but release
+/// storage after exceptional bursts instead of pinning it for the thread life.
+const OBJECT_UPLOADS_SPARE_MAX_BYTES: usize = 256 << 10;
+thread_local! {
+    static OBJECT_UPLOADS_SPARE: std::cell::RefCell<Vec<ObjectUpload>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn recycle_vec_bounded<T>(
+    spare: &std::cell::RefCell<Vec<T>>,
+    mut items: Vec<T>,
+    max_bytes: usize,
+) {
+    // Drop every upload and its nested copy list before retaining only the
+    // outer Vec allocation for the next batch.
+    items.clear();
+    if items.capacity().saturating_mul(std::mem::size_of::<T>()) > max_bytes {
+        return;
+    }
+    let mut spare = spare.borrow_mut();
+    if spare.capacity() < items.capacity() {
+        *spare = items;
+    }
+}
+
 /// The uploads into title texture objects' host copies that wait (`Host::
 /// object_send`, ahead of the submission's lists: their copy takes each
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    std::mem::take(&mut *lock(&OBJECT_UPLOADS))
+    let spare = OBJECT_UPLOADS_SPARE.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    std::mem::replace(&mut *lock(&OBJECT_UPLOADS), spare)
+}
+
+/// Recycle a drained batch after its resources have been handed to retirement.
+pub(crate) fn recycle_objects(uploads: Vec<ObjectUpload>) {
+    OBJECT_UPLOADS_SPARE.with(|slot| {
+        recycle_vec_bounded(slot, uploads, OBJECT_UPLOADS_SPARE_MAX_BYTES);
+    });
+}
+
+#[cfg(test)]
+mod object_upload_scratch_tests {
+    use super::recycle_vec_bounded;
+    use std::cell::RefCell;
+
+    #[test]
+    fn completed_batches_retain_cleared_capacity_without_shrinking() {
+        let spare = RefCell::new(Vec::new());
+        let mut batch = Vec::with_capacity(64);
+        batch.extend(0..32usize);
+        recycle_vec_bounded(&spare, batch, usize::MAX);
+        assert!(spare.borrow().is_empty());
+        assert!(spare.borrow().capacity() >= 64);
+
+        recycle_vec_bounded(&spare, Vec::with_capacity(8), usize::MAX);
+        assert!(spare.borrow().is_empty());
+        assert!(spare.borrow().capacity() >= 64);
+    }
+
+    #[test]
+    fn oversized_batches_are_not_retained() {
+        let spare = RefCell::new(Vec::new());
+        recycle_vec_bounded(&spare, Vec::<u8>::with_capacity(1024), 128);
+        assert!(spare.borrow().is_empty());
+        assert_eq!(spare.borrow().capacity(), 0);
+    }
 }
 
 /// An upload a drain records.
@@ -4284,6 +4369,117 @@ pub(crate) struct Drained {
     pub(crate) mirrors: Vec<u64>,
     /// Slots made again whatever their record (`LARP_FILLED_LEVELS`).
     pub(crate) remakes: Vec<u64>,
+    /// Empty pending-upload storage retained for the next drain.
+    pending_spare: Vec<Pending>,
+}
+
+#[derive(Default)]
+struct DrainScratch {
+    pending: Vec<Pending>,
+    uploads: Vec<Upload>,
+    unbind: Vec<(u64, Arc<Hosted>)>,
+    mirrors: Vec<u64>,
+    remakes: Vec<u64>,
+}
+
+/// Bound the aggregate per-thread scratch retained by texture-event drains.
+const DRAIN_SCRATCH_MAX_BYTES: usize = 512 << 10;
+thread_local! {
+    static DRAIN_SCRATCH: std::cell::RefCell<DrainScratch> =
+        const { std::cell::RefCell::new(DrainScratch {
+            pending: Vec::new(),
+            uploads: Vec::new(),
+            unbind: Vec::new(),
+            mirrors: Vec::new(),
+            remakes: Vec::new(),
+        }) };
+}
+
+fn drain_scratch_bytes(scratch: &DrainScratch) -> usize {
+    scratch.pending.capacity().saturating_mul(std::mem::size_of::<Pending>())
+        .saturating_add(scratch.uploads.capacity().saturating_mul(std::mem::size_of::<Upload>()))
+        .saturating_add(scratch.unbind.capacity().saturating_mul(std::mem::size_of::<(u64, Arc<Hosted>)>()))
+        .saturating_add(scratch.mirrors.capacity().saturating_mul(std::mem::size_of::<u64>()))
+        .saturating_add(scratch.remakes.capacity().saturating_mul(std::mem::size_of::<u64>()))
+}
+
+fn retain_drain_scratch(mut scratch: DrainScratch) {
+    // Drop every Pending/Upload resource reference and every nested copy
+    // allocation before retaining only the outer vector capacities.
+    scratch.pending.clear();
+    scratch.uploads.clear();
+    scratch.unbind.clear();
+    scratch.mirrors.clear();
+    scratch.remakes.clear();
+    let bytes = drain_scratch_bytes(&scratch);
+    if bytes > DRAIN_SCRATCH_MAX_BYTES {
+        return;
+    }
+    DRAIN_SCRATCH.with(|slot| {
+        let mut spare = slot.borrow_mut();
+        if bytes > drain_scratch_bytes(&spare) {
+            *spare = scratch;
+        }
+    });
+}
+
+/// Recycle a drained batch after its uploads and slot operations have run.
+pub(crate) fn recycle_drained(mut drained: Drained) {
+    retain_drain_scratch(DrainScratch {
+        pending: std::mem::take(&mut drained.pending_spare),
+        uploads: std::mem::take(&mut drained.uploads),
+        unbind: std::mem::take(&mut drained.unbind),
+        mirrors: std::mem::take(&mut drained.mirrors),
+        remakes: std::mem::take(&mut drained.remakes),
+    });
+}
+
+#[cfg(test)]
+mod drain_scratch_tests {
+    use super::{
+        drain_scratch_bytes, retain_drain_scratch, DrainScratch, DRAIN_SCRATCH,
+        DRAIN_SCRATCH_MAX_BYTES,
+    };
+
+    #[test]
+    fn completed_drain_releases_entries_and_retains_bounded_vector_storage() {
+        let mut scratch = DrainScratch::default();
+        scratch.pending = Vec::with_capacity(32);
+        scratch.uploads = Vec::with_capacity(32);
+        scratch.unbind = Vec::with_capacity(32);
+        scratch.mirrors = Vec::with_capacity(32);
+        scratch.remakes = Vec::with_capacity(32);
+        let bytes = drain_scratch_bytes(&scratch);
+        assert!(bytes > 0 && bytes <= DRAIN_SCRATCH_MAX_BYTES);
+        retain_drain_scratch(scratch);
+        DRAIN_SCRATCH.with(|slot| {
+            let retained = slot.borrow();
+            assert!(retained.pending.is_empty());
+            assert!(retained.uploads.is_empty());
+            assert!(retained.unbind.is_empty());
+            assert!(retained.mirrors.is_empty());
+            assert!(retained.remakes.is_empty());
+            assert!(drain_scratch_bytes(&retained) >= bytes);
+        });
+    }
+
+    #[test]
+    fn unusually_large_drain_scratch_is_not_retained() {
+        let mut scratch = DrainScratch::default();
+        scratch.pending = Vec::with_capacity(DRAIN_SCRATCH_MAX_BYTES);
+        assert!(drain_scratch_bytes(&scratch) > DRAIN_SCRATCH_MAX_BYTES);
+        // The retention helper discards this local allocation rather than
+        // replacing the normal bounded thread-local spare.
+        let normal = DrainScratch {
+            pending: Vec::with_capacity(1),
+            ..DrainScratch::default()
+        };
+        retain_drain_scratch(normal);
+        retain_drain_scratch(scratch);
+        DRAIN_SCRATCH.with(|slot| {
+            assert!(drain_scratch_bytes(&slot.borrow()) <= DRAIN_SCRATCH_MAX_BYTES);
+        });
+    }
 }
 
 /// What waits for the submission about to start (`Host::texture_send`):
@@ -4309,9 +4505,10 @@ pub(crate) fn take() -> Option<Drained> {
     if filled_on() {
         filled_watch();
     }
-    let (pending, mut mirrors, unbind, mut remakes) = loop {
+    let mut scratch = DRAIN_SCRATCH.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    loop {
         let taken = with_queue(|q| {
-            let unread: Vec<_> = q.uploads.iter()
+            let unread: smallvec::SmallVec<[Arc<Late>; 8]> = q.uploads.iter()
                 .filter(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading))
                 .map(|p| p.late.clone())
                 .collect();
@@ -4319,35 +4516,40 @@ pub(crate) fn take() -> Option<Drained> {
                 return Err(unread);
             }
             if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() && q.remakes.is_empty() {
-                return Ok(None);
+                return Ok(false);
             }
             q.bytes = 0;
-            Ok(Some((
-                std::mem::take(&mut q.uploads),
-                std::mem::take(&mut q.mirrors),
-                std::mem::take(&mut q.unbind),
-                std::mem::take(&mut q.remakes),
-            )))
+            // Give producers empty vectors immediately, while this drain
+            // works on the previous queue contents without holding QUEUE.
+            std::mem::swap(&mut scratch.pending, &mut q.uploads);
+            std::mem::swap(&mut scratch.mirrors, &mut q.mirrors);
+            std::mem::swap(&mut scratch.unbind, &mut q.unbind);
+            std::mem::swap(&mut scratch.remakes, &mut q.remakes);
+            Ok(true)
         });
         match taken {
-            Ok(taken) => break taken?,
+            Ok(true) => break,
+            Ok(false) => {
+                retain_drain_scratch(scratch);
+                return None;
+            }
             Err(unread) => {
                 for late in &unread {
                     read_late(late, true);
                 }
             }
         }
-    };
+    }
     add(DRAINS, 1);
     // These are requests to remake the *current* record, not snapshots.
     // Both lists are processed as By::Drain after all uploads, with no
     // publication in between. Keep each slot's first request. Uploads,
     // unbinds, mip exchanges and later due flips are independent events.
-    distinct_handles(&mut mirrors, Some(&mut remakes));
-    let mut uploads = Vec::with_capacity(pending.len());
+    distinct_handles(&mut scratch.mirrors, Some(&mut scratch.remakes));
+    scratch.uploads.reserve(scratch.pending.len());
     #[cfg(feature = "diagnostics")]
     let now = crate::frame::current();
-    for p in pending {
+    for p in scratch.pending.drain(..) {
         let late = p.late;
         late.hosted.queued.fetch_sub(1, Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -4361,11 +4563,17 @@ pub(crate) fn take() -> Option<Drained> {
         {
             add(COPIES, f.parts.len() as u64);
         }
-        uploads.push(Upload { hosted: late.hosted.clone(), from });
+        scratch.uploads.push(Upload { hosted: late.hosted.clone(), from });
     }
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);
-    Some(Drained { unbind, uploads, mirrors, remakes })
+    Some(Drained {
+        unbind: std::mem::take(&mut scratch.unbind),
+        uploads: std::mem::take(&mut scratch.uploads),
+        mirrors: std::mem::take(&mut scratch.mirrors),
+        remakes: std::mem::take(&mut scratch.remakes),
+        pending_spare: std::mem::take(&mut scratch.pending),
+    })
 }
 
 /// The host state of the registry's textures after a drain.
@@ -5676,7 +5884,7 @@ mod registry_tests {
 mod slots_showing_batch_tests {
     use std::collections::BTreeMap;
 
-    use super::{collect_slots_showing, distinct_handles};
+    use super::{collect_slots_showing, collect_slots_showing_inline, distinct_handles};
 
     #[test]
     fn drain_requests_are_distinct_in_first_seen_order_only_within_one_drain() {
@@ -5713,7 +5921,21 @@ mod slots_showing_batch_tests {
         // (larpcity/larp#5399)
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
+        assert_eq!(
+            collect_slots_showing_inline(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address).as_slice(),
+            slots.as_slice(),
+        );
         assert!(collect_slots_showing(&[], &by_address).is_empty());
+        assert!(collect_slots_showing_inline(&[], &by_address).is_empty());
+
+        // The ninth unique slot promotes the inline set to its hash fallback;
+        // ordering and duplicate suppression stay identical for large fan-outs.
+        by_address.insert(0x4000, (0..20).map(|slot| (slot, ())).collect());
+        let addresses = [0x4000, 0x4000];
+        assert_eq!(
+            collect_slots_showing_inline(&addresses, &by_address).as_slice(),
+            collect_slots_showing(&addresses, &by_address).as_slice(),
+        );
     }
 }
 
