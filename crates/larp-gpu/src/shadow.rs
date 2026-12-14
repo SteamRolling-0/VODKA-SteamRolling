@@ -186,8 +186,9 @@ struct Lines {
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
 }
 
-/// Most card submissions touch only a few dirty intervals per copy.
-pub(crate) type CardDirtyRanges = smallvec::SmallVec<[(usize, usize); 4]>;
+/// Common shadow/card range batches fit in a few inline intervals.
+type InlineRanges = smallvec::SmallVec<[(usize, usize); 4]>;
+pub(crate) type CardDirtyRanges = InlineRanges;
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
@@ -650,7 +651,7 @@ fn clip_join_ranges(
     ranges: &[(usize, usize)],
     start: usize,
     end: usize,
-    out: &mut Vec<(usize, usize)>,
+    out: &mut InlineRanges,
 ) {
     out.clear();
     out.extend(
@@ -1109,7 +1110,7 @@ thread_local! {
 
 #[derive(Default)]
 struct TakeExactScratch {
-    clipped: Vec<(usize, usize)>,
+    clipped: InlineRanges,
     busy: Vec<(usize, usize)>,
     free: Vec<(usize, usize)>,
 }
@@ -7764,22 +7765,22 @@ mod take_exact_range_scratch_tests {
             (80, 96),
             (0, 8),
         ];
-        let mut clipped = Vec::new();
+        let mut clipped = InlineRanges::new();
         clip_join_ranges(&ranges, 8, 44, &mut clipped);
-        assert_eq!(clipped, vec![(8, 20), (24, 44)]);
+        assert_eq!(clipped.as_slice(), &[(8, 20), (24, 44)]);
         let capacity = clipped.capacity();
 
         clip_join_ranges(&[], 8, 44, &mut clipped);
         assert!(clipped.is_empty());
-        assert!(clipped.capacity() >= capacity);
+        assert!(capacity >= 4 && clipped.capacity() >= capacity);
     }
 
     #[test]
     fn clipping_discards_ranges_outside_the_shadow() {
         let ranges = [(0, 4), (48, 64), (16, 24)];
-        let mut clipped = Vec::new();
+        let mut clipped = InlineRanges::new();
         clip_join_ranges(&ranges, 8, 40, &mut clipped);
-        assert_eq!(clipped, vec![(16, 24)]);
+        assert_eq!(clipped.as_slice(), &[(16, 24)]);
     }
 }
 
