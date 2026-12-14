@@ -13406,6 +13406,24 @@ impl HostList {
         }
     }
 
+    /// Combines overlapping or adjacent half-open ranges without widening
+    /// across a gap. Overflow is rejected so callers retain separate steps.
+    fn merge_gpu_write_range(
+        previous: (usize, usize),
+        next: (usize, usize),
+    ) -> Option<(usize, usize)> {
+        let (previous_start, previous_len) = previous;
+        let (next_start, next_len) = next;
+        let previous_end = previous_start.checked_add(previous_len)?;
+        let next_end = next_start.checked_add(next_len)?;
+        if previous_end < next_start || next_end < previous_start {
+            return None;
+        }
+        let start = previous_start.min(next_start);
+        let end = previous_end.max(next_end);
+        Some((start, end - start))
+    }
+
     /// Shaders of the list write `[address, address + len)` of a buffer's
     /// host copy: copied back into title memory once the list has run.
     pub(crate) fn defer_gpu_write(
@@ -13416,14 +13434,17 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
 
-        // Consecutive declarations of the same range need only one step.
-        // Do not deduplicate across another operation: submission order matters.
+        // Consecutive declarations for the same copy can share one snapshot
+        // declaration when their ranges touch. Do not cross another step:
+        // refresh/copy ordering relative to shader writes must remain intact.
         if let Some(Step::GpuWrite(previous, previous_address, previous_len)) =
-            deferred.copies.last()
+            deferred.copies.last_mut()
             && std::sync::Arc::ptr_eq(previous, shadow)
-            && *previous_address == address
-            && *previous_len == len
+            && let Some((start, merged_len)) =
+                merge_gpu_write_range((*previous_address, *previous_len), (address, len))
         {
+            *previous_address = start;
+            *previous_len = merged_len;
             return;
         }
 
@@ -18732,5 +18753,31 @@ mod removal_report_tests {
         assert!(text.contains("; command 3 (op 42 DispatchMesh): first"), "{text}");
         assert!(text.contains("; command 5 (op 42 DispatchMesh): second"), "{text}");
         assert!(!text.contains("command 7"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod gpu_write_range_tests {
+    use super::merge_gpu_write_range;
+
+    #[test]
+    fn merges_identical_overlapping_and_adjacent_ranges() {
+        assert_eq!(merge_gpu_write_range((10, 8), (10, 8)), Some((10, 8)));
+        assert_eq!(merge_gpu_write_range((10, 8), (14, 8)), Some((10, 12)));
+        assert_eq!(merge_gpu_write_range((14, 8), (10, 8)), Some((10, 12)));
+        assert_eq!(merge_gpu_write_range((10, 8), (18, 4)), Some((10, 12)));
+        assert_eq!(merge_gpu_write_range((18, 4), (10, 8)), Some((10, 12)));
+    }
+
+    #[test]
+    fn keeps_disjoint_ranges_separate() {
+        assert_eq!(merge_gpu_write_range((10, 4), (15, 4)), None);
+        assert_eq!(merge_gpu_write_range((15, 4), (10, 4)), None);
+    }
+
+    #[test]
+    fn rejects_overflowing_ranges() {
+        assert_eq!(merge_gpu_write_range((usize::MAX - 2, 4), (0, 1)), None);
+        assert_eq!(merge_gpu_write_range((0, 1), (usize::MAX - 2, 4)), None);
     }
 }
