@@ -410,7 +410,7 @@ mod scalar_buffer_load_tests {
     }
 
     fn scalar_load_program(op: u8, count: u8, kind: ResourceType, heap: bool) -> NativeProgram {
-        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(30, 0)];
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(30, 0x80)];
         if heap {
             words.push(s_mov_b32(7, 0x80));
         } else {
