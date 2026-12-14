@@ -471,17 +471,6 @@ fn stripped(container: &[u8], id: &'static str, strips: Strips, out: &Result<Hos
 /// diagnostics mark and the rules.
 const KEYED: usize = 32 + 1 + 1 + 32;
 
-fn read_shader(path: &Path) -> Option<HostShader> {
-    let _zone = larp_tracy::zone!("shader cache: read");
-    std::fs::read(path).ok().and_then(|bytes| decode(&bytes))
-}
-
-/// `diagnostics`: whether this build's translation of the container is one a
-/// build without the diagnostics feature does not make
-/// (`larp_shader::emit::differs_by_diagnostics`). Only those entries are
-/// kept apart: every other translation is the same in both builds, which
-/// share them. `rules`: the digest of the rules by hash that apply to the
-/// container's program (`larp_shader::emit::rules_for`).
 /// Read an already-persisted translation without triggering a new compile.
 /// DXIL may be shed only when this exact cache entry can restore the same bytes.
 pub(crate) fn cached_dxil(container: &[u8], quad: bool) -> Option<Vec<u8>> {
@@ -500,6 +489,18 @@ pub(crate) fn cached_dxil(container: &[u8], quad: bool) -> Option<Vec<u8>> {
     read_shader(&path).map(|shader| shader.dxil)
 }
 
+
+fn read_shader(path: &Path) -> Option<HostShader> {
+    let _zone = larp_tracy::zone!("shader cache: read");
+    std::fs::read(path).ok().and_then(|bytes| decode(&bytes))
+}
+
+/// `diagnostics`: whether this build's translation of the container is one a
+/// build without the diagnostics feature does not make
+/// (`larp_shader::emit::differs_by_diagnostics`). Only those entries are
+/// kept apart: every other translation is the same in both builds, which
+/// share them. `rules`: the digest of the rules by hash that apply to the
+/// container's program (`larp_shader::emit::rules_for`).
 fn cached(
     id: &'static str,
     build: &[u8; 32],
