@@ -99,6 +99,15 @@ pub fn read_optional(path: &Path) -> Result<String> {
 }
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    stage_write(path, data)?
+        .persist(path)
+        .with_context(|| format!("Replacing {}", path.display()))?;
+    Ok(())
+}
+
+/// Write and flush a private sibling file without replacing the destination.
+/// Callers can validate that the source has not changed before persisting it.
+pub fn stage_write(path: &Path, data: &[u8]) -> Result<tempfile::NamedTempFile> {
     use std::io::Write;
     let parent = path
         .parent()
@@ -107,9 +116,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(data)?;
     file.as_file().sync_all()?;
-    file.persist(path)
-        .with_context(|| format!("Replacing {}", path.display()))?;
-    Ok(())
+    Ok(file)
 }
 
 pub fn path(data_dir: &Path) -> std::path::PathBuf {
