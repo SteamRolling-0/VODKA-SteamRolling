@@ -5167,6 +5167,19 @@ const LATE_MOST: usize = 256;
 /// owned by the transferable batch and can be recycled on the relay thread.
 type DeclaredRanges = smallvec::SmallVec<[(usize, usize); 4]>;
 type Declared = (std::sync::Arc<crate::shadow::Shadow>, DeclaredRanges);
+
+/// Sorts and coalesces declared ranges in place without converting the
+/// transferable inline/spilled payload back into a heap Vec.
+fn join_declared_ranges(ranges: &mut DeclaredRanges) {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, prev| {
+        if next.0 > prev.1 {
+            return false;
+        }
+        prev.1 = prev.1.max(next.1);
+        true
+    });
+}
 type RelayCardPiece = (std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64);
 type RelayInflightPiece = (std::sync::Arc<crate::shadow::Shadow>, usize, usize, usize, u64);
 
@@ -5367,7 +5380,7 @@ fn release(flight: &Flight) {
                     }
                 }
             }
-            None => all.push((shadow.clone(), ranges.clone())),
+            None => all.push((shadow.clone(), ranges.clone().into())),
         }
     }
     for (shadow, ranges) in &all {
@@ -10045,7 +10058,7 @@ impl Host {
         // results go behind those of plans still in the air.
         let mut compares = CardCompares::new(work.taken, work.differs.2);
         for (shadow, mut ranges) in declared {
-            join_ranges(&mut ranges, []);
+            join_declared_ranges(&mut ranges);
             let owner = plan.ranges.len();
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             for (from, to) in ranges {
@@ -18908,6 +18921,19 @@ mod lazy_touch_and_submit_tests {
             }
             None => out.push((key, vec![range])),
         }
+    }
+
+    #[test]
+    fn inline_declared_ranges_merge_overlaps_and_touching_spans() {
+        let mut ranges = DeclaredRanges::from([
+            (8usize, 12usize),
+            (30, 40),
+            (0, 4),
+            (12, 20),
+            (4, 8),
+        ]);
+        join_declared_ranges(&mut ranges);
+        assert_eq!(ranges.as_slice(), &[(0, 20), (30, 40)]);
     }
 
     #[test]
