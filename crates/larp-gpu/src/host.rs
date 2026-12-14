@@ -7717,6 +7717,13 @@ struct HandBackScratch {
     failed: Vec<(usize, usize)>,
 }
 
+fn clear_and_trim_scratch<T>(items: &mut Vec<T>, capacity_limit: usize) {
+    items.clear();
+    if items.capacity() > capacity_limit {
+        *items = Vec::new();
+    }
+}
+
 fn hand_back(back: &[Declared]) {
     let _zone = larp_tracy::zone!("hand back what shaders wrote");
     // Every range first (the pieces that differ, found on several threads),
@@ -7762,9 +7769,15 @@ fn hand_back(back: &[Declared]) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(*from, to - from, written);
         }
-        // Keep the vector capacity, but release the shadow references before
-        // this submission finishes its copy-back phase.
-        work.clear();
+        // Release shadow references and bound scratch retained by this
+        // long-lived submission thread after unusually large copy-back bursts.
+        clear_and_trim_scratch(work, 4096);
+        clear_and_trim_scratch(sorted, 4096);
+        clear_and_trim_scratch(spans, 4096);
+        clear_and_trim_scratch(now, 4 << 20);
+        clear_and_trim_scratch(title, 4 << 20);
+        clear_and_trim_scratch(runs, 16384);
+        clear_and_trim_scratch(failed, 16384);
     });
     for (shadow, declared) in back {
         shadow.copy_back_done(declared);
@@ -19096,3 +19109,25 @@ mod gpu_write_range_tests {
         assert_eq!(merge_gpu_write_range((0, 1), (usize::MAX - 2, 4)), None);
     }
 }
+
+
+#[cfg(test)]
+mod hand_back_scratch_tests {
+    use super::clear_and_trim_scratch;
+
+    #[test]
+    fn scratch_clear_keeps_normal_capacity_and_releases_exceptional_capacity() {
+        let mut ordinary = Vec::with_capacity(8);
+        ordinary.extend([1u32, 2, 3]);
+        clear_and_trim_scratch(&mut ordinary, 8);
+        assert!(ordinary.is_empty());
+        assert_eq!(ordinary.capacity(), 8, "normal working capacity stays reusable");
+
+        let mut exceptional = Vec::with_capacity(32);
+        exceptional.extend([1u32, 2, 3]);
+        clear_and_trim_scratch(&mut exceptional, 8);
+        assert!(exceptional.is_empty());
+        assert_eq!(exceptional.capacity(), 0, "one exceptional burst does not pin memory");
+    }
+}
+
