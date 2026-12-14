@@ -315,19 +315,15 @@ fn translation(
     // of this program's entry alone ([`postfx_key`]).
     let strips = postfx_strips(container);
     let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
-    let out = match CACHE.get() {
-        Some(cache) => cached(
-            cache,
-            id,
-            build(),
-            larp_shader::emit::host_uses_wave32(),
-            larp_shader::emit::differs_by_diagnostics(container),
-            &postfx_key(larp_shader::emit::rules_for(container), strips),
-            container,
-            translate,
-        ),
-        None => translate(container),
-    };
+    let out = cached(
+        id,
+        build(),
+        larp_shader::emit::host_uses_wave32(),
+        larp_shader::emit::differs_by_diagnostics(container),
+        &postfx_key(larp_shader::emit::rules_for(container), strips),
+        container,
+        translate,
+    );
     if strips.any() {
         stripped(container, id, strips, &out);
     }
@@ -487,7 +483,6 @@ fn read_shader(path: &Path) -> Option<HostShader> {
 /// share them. `rules`: the digest of the rules by hash that apply to the
 /// container's program (`larp_shader::emit::rules_for`).
 fn cached(
-    _cache: &Cache,
     id: &'static str,
     build: &[u8; 32],
     wave32: bool,
