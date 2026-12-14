@@ -5163,8 +5163,10 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 const LATE_MOST: usize = 256;
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
-/// (address, end).
-type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
+/// (address, end). Keep the common small list inline; spilled storage remains
+/// owned by the transferable batch and can be recycled on the relay thread.
+type DeclaredRanges = smallvec::SmallVec<[(usize, usize); 4]>;
+type Declared = (std::sync::Arc<crate::shadow::Shadow>, DeclaredRanges);
 type RelayCardPiece = (std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64);
 type RelayInflightPiece = (std::sync::Arc<crate::shadow::Shadow>, usize, usize, usize, u64);
 
@@ -5174,7 +5176,7 @@ type RelayInflightPiece = (std::sync::Arc<crate::shadow::Shadow>, usize, usize, 
 struct RelayLandScratch {
     back: Vec<Declared>,
     back_index: FastMap<usize, usize>,
-    back_ranges: Vec<Vec<(usize, usize)>>,
+    back_ranges: Vec<DeclaredRanges>,
     landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
     ranges: Vec<(usize, usize)>,
     copy_ranges: Vec<(usize, usize, usize)>,
@@ -5282,8 +5284,8 @@ fn relay_land_scratch_bounds_retained_capacities() {
     scratch.inflight_newer.reserve(8193);
     scratch.inflight_outside.reserve(8193);
     scratch.title.reserve((4 << 20) + 1);
-    scratch.back_ranges.push(Vec::with_capacity(128));
-    scratch.back_ranges.push(Vec::with_capacity(1025));
+    scratch.back_ranges.push(DeclaredRanges::with_capacity(128));
+    scratch.back_ranges.push(DeclaredRanges::with_capacity(1025));
 
     scratch.trim();
 
@@ -7770,7 +7772,7 @@ thread_local! {
 /// Appends `range` to the slot for `key` in `out`, creating the slot via
 /// `make` on first sight and deduplicating identical ranges within it.
 fn push_declared_range<T>(
-    out: &mut Vec<(T, Vec<(usize, usize)>)>,
+    out: &mut Vec<(T, DeclaredRanges)>,
     by_key: &mut FastMap<usize, usize>,
     seen: &mut FastSet<(usize, usize, usize)>,
     key: usize,
@@ -7782,7 +7784,7 @@ fn push_declared_range<T>(
     } else {
         let idx = out.len();
         by_key.insert(key, idx);
-        out.push((make(), Vec::new()));
+        out.push((make(), DeclaredRanges::new()));
         idx
     };
     // Preserve first-seen ordering while avoiding a linear scan of every
@@ -18920,7 +18922,7 @@ mod lazy_touch_and_submit_tests {
             (0x200, (512, 640)),
             (0x100, (256, 512)),
         ];
-        let mut fast: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+        let mut fast: Vec<(usize, DeclaredRanges)> = Vec::new();
         let mut by_key: FastMap<usize, usize> = FastMap::default();
         let mut seen: FastSet<(usize, usize, usize)> = FastSet::default();
         let mut linear: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
@@ -18928,7 +18930,13 @@ mod lazy_touch_and_submit_tests {
             push_declared_range(&mut fast, &mut by_key, &mut seen, key, || key, range);
             linear_push_declared(&mut linear, key, range);
         }
-        assert_eq!(fast, linear);
+        let normalised = fast
+            .iter()
+            .map(|(key, ranges)| (*key, ranges.iter().copied().collect::<Vec<_>>()))
+            .collect::<Vec<_>>();
+        assert_eq!(normalised, linear);
+        assert!(fast.iter().all(|(_, ranges)| ranges.capacity() <= 4),
+            "the fixed common case should stay inline");
 
         let mut seed: u64 = 0x5EED_CAFE_BABE_1234;
         let mut next = || -> usize {
@@ -18937,7 +18945,7 @@ mod lazy_touch_and_submit_tests {
             seed ^= seed << 17;
             seed as usize
         };
-        let mut fast_fuzz: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+        let mut fast_fuzz: Vec<(usize, DeclaredRanges)> = Vec::new();
         let mut by_key_fuzz: FastMap<usize, usize> = FastMap::default();
         let mut seen_fuzz: FastSet<(usize, usize, usize)> = FastSet::default();
         let mut linear_fuzz: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
@@ -18949,7 +18957,13 @@ mod lazy_touch_and_submit_tests {
             push_declared_range(&mut fast_fuzz, &mut by_key_fuzz, &mut seen_fuzz, key, || key, range);
             linear_push_declared(&mut linear_fuzz, key, range);
         }
-        assert_eq!(fast_fuzz, linear_fuzz);
+        let normalised_fuzz = fast_fuzz
+            .iter()
+            .map(|(key, ranges)| (*key, ranges.iter().copied().collect::<Vec<_>>()))
+            .collect::<Vec<_>>();
+        assert_eq!(normalised_fuzz, linear_fuzz);
+        assert!(fast_fuzz.iter().any(|(_, ranges)| ranges.capacity() > 4),
+            "the fuzz case should exercise spilled range storage");
     }
 
     #[test]
