@@ -13441,7 +13441,7 @@ impl HostList {
             deferred.copies.last_mut()
             && std::sync::Arc::ptr_eq(previous, shadow)
             && let Some((start, merged_len)) =
-                merge_gpu_write_range((*previous_address, *previous_len), (address, len))
+                Self::merge_gpu_write_range((*previous_address, *previous_len), (address, len))
         {
             *previous_address = start;
             *previous_len = merged_len;
