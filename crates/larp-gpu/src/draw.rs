@@ -5011,6 +5011,11 @@ impl State {
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         for (n, &index) in slots.iter().enumerate() {
+            // An in-flight list may still pick this buffer view by its old
+            // index. Keep the prior pick until slotfree returns the slot.
+            if host.buffer_slot_held(index) {
+                continue;
+            }
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -5027,6 +5032,11 @@ impl State {
                 Some(crate::descriptor::host::Mirrored::Resolved(view)) => (view, false),
                 None => (None, false),
             };
+            // The slot may have been freed after the early test above. Its
+            // locked making leaves it untouched; preserve the previous pick.
+            if view.is_none() && host.buffer_slot_held(index) {
+                continue;
+            }
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
