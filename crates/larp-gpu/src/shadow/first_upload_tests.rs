@@ -74,7 +74,7 @@ pub(crate) fn with_object(test: impl FnOnce(&mut [u8])) {
 fn assert_idle() {
     assert_eq!(crate::host::submissions(), (0, 0), "run this test alone");
     assert!(buffers().is_empty());
-    assert!(LOOSE.lock().unwrap().is_empty());
+    assert!(LOOSE.read().unwrap().is_empty());
     assert_eq!(regions::taken_now(), [0, 0]);
     assert_eq!(taken_copies(), [0, 0]);
     assert!(!owned_sends_waiting());
