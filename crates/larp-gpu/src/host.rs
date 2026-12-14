@@ -5330,8 +5330,12 @@ thread_local! {
 /// to the copy's refreshes until the submission lands, with nothing put
 /// back into title memory from them (the other copy's own flight puts the
 /// same bytes there). Until then they count as that other copy's writes
-/// in the air.
-type Closed = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>, std::sync::Arc<crate::shadow::Shadow>);
+/// in the air. Commonly one or two spans fit inline and travel with
+/// the fence-owned submission record without a separate allocation.
+type Closed = (std::sync::Arc<crate::shadow::Shadow>, DeclaredRanges, std::sync::Arc<crate::shadow::Shadow>);
+type ClosedBatch = smallvec::SmallVec<[Closed; 2]>;
+type SubmissionBacks = smallvec::SmallVec<[(usize, usize); 4]>;
+type SubmissionWrites = smallvec::SmallVec<[(usize, crate::queue::Written, usize, u64); 2]>;
 
 /// What flights' [`Closed`] ranges add to the line: (address, end) and
 /// (owner, address, end), the owner the copy the bytes came from.
@@ -5427,14 +5431,14 @@ struct Sent {
     card: Option<CardPlan>,
     back: Vec<Declared>,
     /// Ranges its card copies wrote from other copies ([`Closed`]).
-    closed: Vec<Closed>,
+    closed: ClosedBatch,
     /// Title memory ranges written by its texture read-backs on landing.
-    backs: Vec<(usize, usize)>,
+    backs: SubmissionBacks,
     /// Its bottom-of-pipe writes: address, what, bytes, and the value of
     /// its host queue's fence signalled behind the list that holds the
     /// write (at most `fence`: a list that ends at a write a queue may wait
     /// for ends a group of the submission's lists, [`Host::submit`]).
-    writes: Vec<(usize, crate::queue::Written, usize, u64)>,
+    writes: SubmissionWrites,
     /// What its lists touch, for the other host queue's work sent while
     /// it may run.
     touch: Option<FlightTouch>,
@@ -5457,8 +5461,8 @@ struct Flight {
     order: Vec<usize>,
     card: Option<CardPlan>,
     back: Vec<Declared>,
-    closed: Vec<Closed>,
-    backs: Vec<(usize, usize)>,
+    closed: ClosedBatch,
+    backs: SubmissionBacks,
     /// As [`Sent`]'s.
     touch: Option<FlightTouch>,
     /// As [`Sent`]'s, landed with its lists.
@@ -12192,9 +12196,9 @@ impl Host {
                 let mark = marks.first().copied().unwrap_or(fence);
                 self.sends_at.store(mark, Ordering::Release);
             }
-            let mut closed: Vec<Closed> = Vec::new();
-            let mut backs = Vec::new();
-            let mut writes = Vec::new();
+            let mut closed = ClosedBatch::new();
+            let mut backs = SubmissionBacks::new();
+            let mut writes = SubmissionWrites::new();
             let mut group = 0;
             for list in runs {
                 if list.has_dirty(DIRTY_CARD_CLOSED) {
@@ -12209,7 +12213,11 @@ impl Host {
                                     ranges.push(range);
                                 }
                             }
-                            None => closed.push((copy.clone(), vec![range], from.clone())),
+                            None => {
+                                let mut ranges = DeclaredRanges::new();
+                                ranges.push(range);
+                                closed.push((copy.clone(), ranges, from.clone()));
+                            },
                         }
                     }
                 }
@@ -18935,6 +18943,20 @@ mod lazy_touch_and_submit_tests {
         ]);
         join_declared_ranges(&mut ranges);
         assert_eq!(ranges.as_slice(), &[(0, 20), (30, 40)]);
+    }
+
+    #[test]
+    fn small_submission_range_payloads_stay_inline() {
+        let mut ranges = DeclaredRanges::new();
+        ranges.extend([(0, 64), (128, 192)]);
+        let mut backs = SubmissionBacks::new();
+        backs.extend([(0, 16), (32, 64)]);
+        let writes = SubmissionWrites::new();
+        let mut closed = ClosedBatch::new();
+        assert!(closed.capacity() >= 2 && closed.is_empty());
+        assert!(ranges.capacity() >= 4 && ranges.len() == 2);
+        assert!(backs.capacity() >= 4 && backs.len() == 2);
+        assert!(writes.capacity() >= 2 && writes.is_empty());
     }
 
     #[test]
