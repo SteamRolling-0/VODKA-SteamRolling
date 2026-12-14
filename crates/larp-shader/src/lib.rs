@@ -77,6 +77,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/loops.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/amd_branches.rs"),
+        // Included in opt.rs; part of the translator and shader-cache identity.
+        include_str!("emit/bitcode/opt/guarded.rs"),
         // A single-wave compute group with a divergent loop barrier can need
         // lane pairs even without an entry in the rules by hash.
         include_str!("emit/bitcode/pairs.rs"),

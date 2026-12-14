@@ -396,7 +396,9 @@ mod scalar_buffer_load_tests {
     const fn s_buffer_load(op: u8, dst: u8, base: u8) -> [u32; 2] {
         [
             0x3D << 26 | (op as u32) << 18 | (dst as u32) << 6 | (base as u32 >> 1),
-            0,
+            // NULL SOffset makes the fixture address known and non-wrapping,
+            // so this test exercises vectorization, not the scalar safety fallback.
+            125 << 25,
         ]
     }
 
