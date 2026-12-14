@@ -15,32 +15,68 @@
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Once, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use larp_pipeline::{Cache, Converter};
+use larp_pipeline::{Cache, CacheKey, Converter};
 use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::{MemoryWrite, RootIndexedView, TableUavWrite};
 use larp_shader::{HwStage, RootType};
 
-static CACHE: OnceLock<Cache> = OnceLock::new();
-static HITS: AtomicU64 = AtomicU64::new(0);
-static MISSES: AtomicU64 = AtomicU64::new(0);
+static CACHE: ShaderCache = ShaderCache::new();
+
+struct ShaderCache {
+    disk: OnceLock<Cache>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    store_failures: AtomicU64,
+    warn_open: Once,
+    warn_write: Once,
+}
+
+impl ShaderCache {
+    const fn new() -> Self {
+        Self {
+            disk: OnceLock::new(),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            store_failures: AtomicU64::new(0),
+            warn_open: Once::new(),
+            warn_write: Once::new(),
+        }
+    }
+
+    fn open(&self, dir: PathBuf) {
+        match Cache::open(dir) {
+            Ok(cache) => {
+                let _ = self.disk.set(cache);
+            }
+            Err(error) => self.warn_open.call_once(|| {
+                self.store_failures.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(error = %error, "shader cache: cannot be opened, every shader is translated afresh");
+            }),
+        }
+    }
+}
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
-    match Cache::open(dir) {
-        Ok(cache) => {
-            let _ = CACHE.set(cache);
-        }
-        Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
-    }
+    CACHE.open(dir);
 }
 
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
-    (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
+    (
+        CACHE.hits.load(Ordering::Relaxed),
+        CACHE.misses.load(Ordering::Relaxed),
+    )
+}
+
+/// Failed shader publications since startup, plus one if a requested cache
+/// could not be opened. Running without requesting a cache is not a failure.
+pub fn store_failures() -> u64 {
+    CACHE.store_failures.load(Ordering::Relaxed)
 }
 
 /// Probes the host D3D12 device so view-heap limits and host wave width
@@ -426,37 +462,14 @@ fn stripped(container: &[u8], id: &'static str, strips: Strips, out: &Result<Hos
     }
 }
 
-/// The cache entry's converter: the build, host wave mode, diagnostics mark,
-/// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
-struct Translate<F> {
-    /// The converter's name: the translation or its quad mask variant.
-    id: &'static str,
-    translate: F,
-    ran: AtomicBool,
-}
-
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
-    fn id(&self) -> &'static str {
-        self.id
-    }
-    fn version(&self) -> u32 {
-        // Version 3 adds exact raw-address write-footprint metadata.
-        // Version 4 adds root-UAV write-slot metadata.
-        // Version 5 adds table-UAV descriptor entry metadata.
-        5
-    }
-    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
-        let _zone = larp_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
-    }
-}
-
 /// The key's bytes before the container: the build, the host wave mode, the
 /// diagnostics mark and the rules.
 const KEYED: usize = 32 + 1 + 1 + 32;
+
+fn read_shader(path: &Path) -> Option<HostShader> {
+    let _zone = larp_tracy::zone!("shader cache: read");
+    std::fs::read(path).ok().and_then(|bytes| decode(&bytes))
+}
 
 /// `diagnostics`: whether this build's translation of the container is one a
 /// build without the diagnostics feature does not make
@@ -465,7 +478,7 @@ const KEYED: usize = 32 + 1 + 1 + 32;
 /// share them. `rules`: the digest of the rules by hash that apply to the
 /// container's program (`larp_shader::emit::rules_for`).
 fn cached(
-    cache: &Cache,
+    _cache: &Cache,
     id: &'static str,
     build: &[u8; 32],
     wave32: bool,
@@ -474,36 +487,43 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    let Some(cache) = CACHE.disk.get() else {
+        return translate(container);
+    };
     let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
-    let converter = Translate {
-        id,
-        translate,
-        ran: AtomicBool::new(false),
-    };
-    for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        let read = {
-            let _zone = larp_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
-        };
-        if let Some(shader) = read {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
-                (&MISSES, "translated and cached")
-            } else {
-                (&HITS, "from the cache")
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
-            return Ok(shader);
-        }
-        tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
-        let _ = std::fs::remove_file(&path);
+    // Keep the version aligned with Translate::version(): v5 includes the
+    // fork's table-UAV descriptor write metadata in the VSH4 encoding.
+    let key = CacheKey::for_version(id, 5, &input);
+    let path = cache.path_for(&key);
+    if let Some(shader) = read_shader(&path) {
+        CACHE.hits.fetch_add(1, Ordering::Relaxed);
+        tracing::trace!(path = %path.display(), "shader cache: from the cache");
+        return Ok(shader);
     }
-    MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+
+    // Preserve a successful translation even when storage is full, read-only,
+    // or temporarily unavailable. Pipeline::Shader retains this result in its
+    // OnceLock for the lifetime of the runtime shader.
+    let shader = translate(container)?;
+    CACHE.misses.fetch_add(1, Ordering::Relaxed);
+    let bytes = {
+        let _zone = larp_tracy::zone!("shader cache: encode");
+        encode(&shader)
+    };
+    if let Err(error) = cache.store(&key, &bytes) {
+        CACHE.store_failures.fetch_add(1, Ordering::Relaxed);
+        CACHE.warn_write.call_once(|| {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "shader cache: write failed, using the translation in memory"
+            );
+        });
+    } else {
+        tracing::trace!(path = %path.display(), "shader cache: translated and cached");
+    }
+    Ok(shader)
 }
 
 const MAGIC: &[u8; 4] = b"VSH4";
