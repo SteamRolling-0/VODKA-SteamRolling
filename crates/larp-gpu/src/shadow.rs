@@ -5611,6 +5611,22 @@ impl Seen {
 #[cfg(feature = "diagnostics")]
 static LOST: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+pub(crate) mod first_upload_tests;
+
+/// Make a staging allocation. Tests can refuse one deterministically without
+/// exhausting driver memory; release builds call the allocator directly.
+fn make_staging(want: crate::staging::Want) -> Option<crate::staging::Made> {
+    #[cfg(test)]
+    {
+        first_upload_tests::make(want)
+    }
+    #[cfg(not(test))]
+    {
+        want.make()
+    }
+}
+
 /// [`found`] by the table of title buffers.
 ///
 /// The table's lock protects the table; the host's calls that make a copy
@@ -5756,7 +5772,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
                         // Nothing stored: both locks let go while it is made.
                         drop(map);
                         drop(upload.take());
-                        match want.make() {
+                        match make_staging(want) {
                             Some(made) => upload = Some(made),
                             None => no_memory = true,
                         }
