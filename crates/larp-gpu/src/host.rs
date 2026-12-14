@@ -2594,6 +2594,8 @@ pub(crate) struct HostList {
     /// the buffer, the bytes used, and whether it is in the constant buffer
     /// state (it decays to the common state when a submission has run).
     card_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
+    /// Shared zero source for padded card-side shader resource views.
+    card_zero: OnceLock<Option<ID3D12Resource>>,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -8335,6 +8337,7 @@ impl Host {
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
+                card_zero: OnceLock::new(),
                 card_reads: Mutex::default(),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
@@ -13885,6 +13888,102 @@ impl HostList {
                 (address + len) as usize,
             ));
             Some((buffer.clone(), at))
+        }
+    }
+
+    /// Copies a possibly short shadow range to card-local constant memory,
+    /// padding it with zeros to the descriptor's required byte length.
+    pub(crate) fn card_srv_padded(
+        &self,
+        shadow: &crate::shadow::Shadow,
+        address: u64,
+        copy_len: u64,
+        need: u64,
+    ) -> Option<u64> {
+        const SIZE: u64 = 1 << 20;
+        const MAX_VIEW: u64 = 0x1_0000;
+        if need == 0 || need > MAX_VIEW || copy_len > need {
+            return None;
+        }
+        let host = host()?;
+        let offset = if copy_len > 0 {
+            let offset = shadow.offset_in(address)?;
+            if shadow.left(address) < copy_len {
+                return None;
+            }
+            offset
+        } else {
+            0
+        };
+        let zero = if copy_len < need {
+            self.card_zero.get_or_init(|| {
+                let (buffer, data) = host.shared_buffer(Pool::Bind, MAX_VIEW)?;
+                // SAFETY: shared_buffer maps MAX_VIEW writable bytes for this buffer.
+                unsafe { std::ptr::write_bytes(data, 0, MAX_VIEW as usize) };
+                name(&buffer, || "zero padding source for card SRVs".into());
+                Some(buffer)
+            }).as_ref()?.clone()
+        } else {
+            // No padding copy is needed.
+            ID3D12Resource::default()
+        };
+        let room = need.next_multiple_of(256);
+        self.mark_dirty(DIRTY_CARD_CONSTANTS | DIRTY_CARD_READS);
+        let mut slot = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
+            name(&buffer, || "list constants on the card".into());
+            *slot = Some((buffer, 0, false));
+        }
+        let (buffer, used, readable) = slot.as_mut()?;
+        if used.checked_add(room)? > SIZE {
+            return None;
+        }
+        let at = *used;
+        *used += room;
+        let constants = if self.compute {
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        } else {
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+        };
+        self.note_gpu_work();
+        // SAFETY: the source and destination resources are retained for this list;
+        // offsets and lengths were checked against their allocations above.
+        unsafe {
+            if *readable {
+                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
+            if copy_len > 0 {
+                self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }]);
+                self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, copy_len);
+                self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
+                    std::ptr::from_ref(shadow) as usize,
+                    address as usize,
+                    (address + copy_len) as usize,
+                ));
+            }
+            if copy_len < need {
+                self.list.ResourceBarrier(&[transition(
+                    &zero,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                self.list.CopyBufferRegion(buffer, at + copy_len, &zero, 0, need - copy_len);
+                self.list.ResourceBarrier(&[transition(
+                    &zero,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            *readable = true;
+            Some(buffer.GetGPUVirtualAddress() + at)
         }
     }
 
