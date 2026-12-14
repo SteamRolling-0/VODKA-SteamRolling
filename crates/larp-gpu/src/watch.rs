@@ -1761,6 +1761,30 @@ fn guard(start: usize, end: usize) -> Option<(Vec<usize>, Option<PendingNote>)> 
 }
 
 /// [`guard`] for memory known to be a view.
+/// Reused block lists for the covered-view write-watch fast path.
+#[derive(Default)]
+struct GuardViewScratch {
+    dirty: Vec<usize>,
+    newly_committed: Vec<usize>,
+}
+
+const GUARD_VIEW_SCRATCH_LIMIT: usize = 8192;
+
+thread_local! {
+    static DIRTY_SCRATCH: std::cell::RefCell<GuardViewScratch> =
+        const { std::cell::RefCell::new(GuardViewScratch {
+            dirty: Vec::new(),
+            newly_committed: Vec::new(),
+        }) };
+}
+
+fn clear_guard_view_scratch(items: &mut Vec<usize>) {
+    items.clear();
+    if items.capacity() > GUARD_VIEW_SCRATCH_LIMIT {
+        *items = Vec::new();
+    }
+}
+
 fn guard_view(start: usize, end: usize) -> (Vec<usize>, Option<PendingNote>) {
     let _zone = larp_tracy::zone_fine!("guards: guard a view");
     install();
@@ -1780,29 +1804,31 @@ fn guard_view(start: usize, end: usize) -> (Vec<usize>, Option<PendingNote>) {
     if g.is_covered(first, last) {
         // Re-check any absent blocks in case ordinary allocations committed there.
         if !g.absent.is_empty() {
-            let mut newly_committed = Vec::new();
-            let mut uncommitted_until = first;
-            for &block in g.absent.range(first..last) {
-                if block >= uncommitted_until {
-                    uncommitted_until = uncommitted_end(block);
+            DIRTY_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                let newly_committed = &mut scratch.newly_committed;
+                newly_committed.clear();
+                let mut uncommitted_until = first;
+                for &block in g.absent.range(first..last) {
+                    if block >= uncommitted_until {
+                        uncommitted_until = uncommitted_end(block);
+                    }
+                    if block >= uncommitted_until {
+                        newly_committed.push(block);
+                    }
                 }
-                if block >= uncommitted_until {
-                    newly_committed.push(block);
+                for &block in newly_committed.iter() {
+                    g.absent.remove(&block);
+                    g.dirty.insert(block);
                 }
-            }
-            for block in newly_committed {
-                g.absent.remove(&block);
-                g.dirty.insert(block);
-            }
-        }
-        thread_local! {
-            static DIRTY_SCRATCH: std::cell::RefCell<Vec<usize>> =
-                const { std::cell::RefCell::new(Vec::new()) };
+                clear_guard_view_scratch(newly_committed);
+            });
         }
         let mut written_blocks = Vec::new();
         let mut to_arm = Vec::new();
         DIRTY_SCRATCH.with(|cell| {
-            let mut dirty = cell.borrow_mut();
+            let mut scratch = cell.borrow_mut();
+            let dirty = &mut scratch.dirty;
             dirty.clear();
             dirty.extend(g.dirty.range(first..last).copied());
             for &block in dirty.iter() {
@@ -1821,6 +1847,7 @@ fn guard_view(start: usize, end: usize) -> (Vec<usize>, Option<PendingNote>) {
                     to_arm.push(block);
                 }
             }
+            clear_guard_view_scratch(dirty);
         });
         if written_blocks.is_empty() && to_arm.is_empty() {
             return (Vec::new(), None);

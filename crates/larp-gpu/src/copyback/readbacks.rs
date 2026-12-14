@@ -35,7 +35,7 @@ use std::sync::Weak;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use crate::host::{Host, HostList};
+use crate::host::{FastMap, Host, HostList};
 use crate::shadow::{Shadow, joined};
 
 #[cfg(test)]
@@ -459,6 +459,20 @@ pub(crate) struct Back {
     frame: u64,
 }
 
+fn find_readback_index<T, V, R>(
+    writes: &[(Arc<T>, V, R)],
+    target: &Arc<T>,
+    indexed: Option<&FastMap<usize, usize>>,
+) -> Option<usize> {
+    if let Some(indexed) = indexed {
+        indexed.get(&(Arc::as_ptr(target) as usize)).copied()
+    } else {
+        writes.iter().position(|(object, _, _)| Arc::ptr_eq(object, target))
+    }
+}
+
+const READBACK_INDEX_THRESHOLD: usize = 8;
+
 /// The ranges of readback objects the lists of `runs` declared written
 /// (`HostList::readback_writes`), joined per object generation, with one
 /// read-back buffer per object; with the check,
@@ -469,6 +483,9 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
         return Vec::new();
     }
     let mut writes: Vec<(Arc<Readback>, Arc<Shadow>, Vec<_>)> = Vec::new();
+    // Keep cache-friendly linear lookup for small batches; index only after
+    // enough distinct readbacks accumulate to justify the hash table.
+    let mut by_readback: Option<FastMap<usize, usize>> = None;
     for run in runs {
         for Writes { shadow, mut ranges } in run.readback_writes() {
             let Some(rb) = shadow.readback().cloned() else { continue };
@@ -480,9 +497,22 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
             if ranges.is_empty() {
                 continue;
             }
-            match writes.iter_mut().find(|(object, _, _)| Arc::ptr_eq(object, &rb)) {
-                Some((_, _, merged)) => merged.extend(ranges),
-                None => writes.push((rb, shadow, ranges)),
+            let key = Arc::as_ptr(&rb) as usize;
+            if let Some(index) = find_readback_index(&writes, &rb, by_readback.as_ref()) {
+                writes[index].2.extend(ranges);
+            } else {
+                let index = writes.len();
+                writes.push((rb, shadow, ranges));
+                if let Some(indexed) = by_readback.as_mut() {
+                    indexed.insert(key, index);
+                } else if writes.len() >= READBACK_INDEX_THRESHOLD {
+                    let mut indexed = FastMap::default();
+                    indexed.reserve(writes.len());
+                    for (index, (object, _, _)) in writes.iter().enumerate() {
+                        indexed.insert(Arc::as_ptr(object) as usize, index);
+                    }
+                    by_readback = Some(indexed);
+                }
             }
         }
     }
@@ -956,4 +986,37 @@ pub(super) fn report(frames: f64) {
         ever[VERIFY_EQUAL] + ever[VERIFY_DIFFERENT],
         ever[VERIFY_DIFFERENT],
     );
+}
+
+
+#[cfg(test)]
+mod readback_index_tests {
+    use super::{find_readback_index, FastMap};
+    use std::sync::Arc;
+
+    #[test]
+    fn lookup_preserves_arc_identity_in_linear_and_indexed_modes() {
+        let first = Arc::new(7u8);
+        let second = Arc::new(7u8);
+        let entries = vec![
+            (first.clone(), (), ()),
+            (second.clone(), (), ()),
+        ];
+
+        assert_eq!(find_readback_index(&entries, &first, None), Some(0));
+        assert_eq!(find_readback_index(&entries, &second, None), Some(1));
+        assert_eq!(find_readback_index(&entries, &Arc::new(7u8), None), None);
+
+        let mut indexed = FastMap::default();
+        indexed.insert(Arc::as_ptr(&first) as usize, 0);
+        indexed.insert(Arc::as_ptr(&second) as usize, 1);
+        assert_eq!(find_readback_index(&entries, &first, Some(&indexed)), Some(0));
+        assert_eq!(find_readback_index(&entries, &second, Some(&indexed)), Some(1));
+        assert_eq!(find_readback_index(&entries, &Arc::new(7u8), Some(&indexed)), None);
+    }
+
+    #[test]
+    fn index_threshold_keeps_small_batches_on_the_linear_path() {
+        assert_eq!(super::READBACK_INDEX_THRESHOLD, 8);
+    }
 }
