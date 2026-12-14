@@ -600,10 +600,18 @@ mod scalar_buffer_load_tests {
             .find(|name| name.contains("rawBufferStore"))
             .expect("rawBufferStore intrinsic");
         assert_eq!(dxil_named_call_count(&dxil, store), 1, "{names:?}");
-        // DXC may choose an integer or floating-point return overload for
-        // equivalent raw loads. Count every overload, not just the first
-        // symbol-table name (rawBufferLoad.i32).
-        dxil_call_count_matching(&dxil, |name| name.starts_with("dx.op.rawBufferLoad."))
+        // SRV table and resource-heap reads use rawBufferLoad. A table CBV
+        // instead uses cbufferLoadLegacy (the native constant-cache path).
+        // Count the intrinsic selected by this descriptor path; the heap
+        // path intentionally counts only its raw branch, not its CBV fallback.
+        if kind == ResourceType::Cbv && !heap {
+            dxil_call_count_matching(&dxil, |name| name.starts_with("dx.op.cbufferLoadLegacy."))
+        } else {
+            // DXC may choose an integer or floating-point return overload for
+            // equivalent raw loads. Count every overload, not just the first
+            // symbol-table name (rawBufferLoad.i32).
+            dxil_call_count_matching(&dxil, |name| name.starts_with("dx.op.rawBufferLoad."))
+        }
     }
 
     #[test]
