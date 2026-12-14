@@ -8224,8 +8224,7 @@ impl State {
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
-        arguments: u64,
-        count: Option<u64>,
+        records: crate::indirect::Records,
     ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -8289,7 +8288,7 @@ impl State {
             ));
             return false;
         }
-        let len = u64::from(stride) * u64::from(max.max(1));
+        let (arguments, len, count) = (records.address, records.bytes, records.counter);
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
             return false;
@@ -8308,19 +8307,16 @@ impl State {
         // half-resolution record the title submits. Reuse it only when both
         // texture extents and the complete record are proven to match.
         let water = if kind == DISPATCH && max == 1 && count.is_none() {
-            let span = args.span();
-            let records = crate::indirect::Records {
-                buffer_start: span.0,
-                address: arguments,
-                bytes: len,
-                counter: count,
-            };
-            self.water_arguments(p, &records, span)
+            self.water_arguments(p, &records, args.span())
         } else {
             None
         };
         let arguments = water.as_ref().map_or(arguments, |r| r.address);
         let offset = args.offset(arguments);
+        if !crate::indirect::aligned_offsets(offset, counter.as_ref().map(|(s, at)| s.offset(*at))) {
+            why("unaligned host argument or count offset");
+            return false;
+        }
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that
