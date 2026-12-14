@@ -134,16 +134,21 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    host_float_bits, host_max_wave, host_uses_wave32, native_fp16_enabled, set_host_max_wave,
-    set_host_native_fp16, host_nvidia, set_host_nvidia,
+    host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia,
+    set_host_nvidia, promote_bindings_enabled, root_budget_guard, with_promote_cbvs_disabled,
 };
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
 pub use lower::{host_is_rdna2, set_host_rdna2};
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES,
+    PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE,
+    SAMPLER_SPACE, SHIFT_PACK_SHIFT, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS,
+    SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, TABLE_SLOT_MASK,
+    USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SRV_SHIFTS,
+    USER_QUAD_MASK, USER_ZERO, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED,
+    VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit,
+    view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
@@ -206,6 +211,12 @@ const FAST_MUL_LEGACY: u32 = 256;
 /// DXIL intrinsics instead of multi-instruction NaN/signed-zero/software
 /// emulations.
 pub(crate) const FAST_FP: u32 = 512;
+
+/// In a program with a float class check, keep the exact legacy multiply
+/// only where a class check, an ordered or unordered compare, or a strict
+/// output can read the product (its backward cone), and take the host
+/// multiply elsewhere as programs without a check do.
+pub(crate) const CLASS_CONE_MUL: u32 = 16384;
 
 static RX_9000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -302,9 +313,9 @@ fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
+    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP | CLASS_CONE_MUL;
     let default = if amd && lighting_override(amd_fast) != Some(true) {
-        all & !(FAST_FP | FAST_MUL_LEGACY)
+        all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL)
     } else {
         all
     };
@@ -338,7 +349,7 @@ fn fast_fp_is_on_by_default_and_can_be_disabled() {
 #[test]
 fn amd_lighting_masks_only_fast_math_unless_explicitly_requested() {
     let all = shader_passes(None, None, false);
-    let strict = all & !(FAST_FP | FAST_MUL_LEGACY);
+    let strict = all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL);
     assert_ne!(strict, all);
     for mask in [None, Some(""), Some("bogus")] {
         for fast in [None, Some("0"), Some(" OFF "), Some("false"), Some("typo")] {
@@ -364,7 +375,7 @@ fn rx_9000_passes_preserve_the_release_mask_and_honor_explicit_settings() {
         assert!(!rx_9000_device(0x1002, id));
     }
     let all = shader_passes(None, None, false);
-    let strict = all & !(FAST_FP | FAST_MUL_LEGACY);
+    let strict = all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL);
     for mask in [None, Some(""), Some("bad")] {
         for fast in [None, Some(""), Some("invalid"), Some("1"), Some(" ON ")] {
             assert_eq!(ShaderPasses::new(mask, fast).rx_9000, all);
@@ -424,18 +435,6 @@ pub struct HostShader {
     /// Root UAVs (raw buffers) the shader reads or writes: `u<index>` in
     /// [`ROOT_CBV_SPACE`].
     pub root_uavs: Vec<u8>,
-    /// Statically described raw-address stores. The runtime narrows copyback
-    /// only when every store is provable and resolves to a root descriptor.
-    pub memory_writes: Vec<crate::resource::MemoryWrite>,
-    pub memory_writes_complete: bool,
-    /// Root descriptor slots with a buffer store or atomic operation.
-    pub root_uav_writes: Vec<u8>,
-    /// False if a possible descriptor store could not be classified safely.
-    pub root_uav_writes_complete: bool,
-    /// Root-table UAV descriptor entries that may be written.
-    pub table_uav_writes: Vec<crate::resource::TableUavWrite>,
-    /// False if a possible table descriptor write could not be classified.
-    pub table_uav_writes_complete: bool,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
     /// Table descriptors (root parameter, dword in the table), in order,
@@ -731,12 +730,6 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
-        memory_writes: Vec::new(),
-        memory_writes_complete: true,
-        root_uav_writes: Vec::new(),
-        root_uav_writes_complete: true,
-        table_uav_writes: Vec::new(),
-        table_uav_writes_complete: true,
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
         half_accesses: 0,
@@ -1919,12 +1912,6 @@ fn emit_program(
         root_cbvs: l.root_cbvs,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
-        memory_writes: res.memory_writes.clone(),
-        memory_writes_complete: res.memory_writes_complete,
-        root_uav_writes: res.root_uav_writes.clone(),
-        root_uav_writes_complete: res.root_uav_writes_complete,
-        table_uav_writes: res.table_uav_writes.clone(),
-        table_uav_writes_complete: res.table_uav_writes_complete,
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
         half_accesses: l.half_accesses,
@@ -2266,18 +2253,20 @@ mod paired_retry_tests {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
-            memory_writes: Vec::new(),
-            memory_writes_complete: false,
-            root_uav_writes: Vec::new(),
-            root_uav_writes_complete: false,
-            table_uav_writes: Vec::new(),
-            table_uav_writes_complete: false,
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
             half_accesses: 0,
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
         }
     }
 
