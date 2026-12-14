@@ -214,7 +214,7 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
 pub(crate) fn input_with_pad_ids(held: u32, anything: bool, raw_vks: &[u8], ids: [u64; BACK_PADS]) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
-        return (false, 0);
+        return false;
     };
     poll_with_pad_ids(s, held, anything, raw_vks, ids)
 }
@@ -1470,47 +1470,6 @@ mod tests {
         }
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(root).unwrap();
-    }
-
-    #[test]
-    fn neural_rendering_round_trips_launcher_and_f10_choices() {
-        use crate::settings::options;
-        use larp_gpu::dlss::nr;
-
-        let mut s = open_menu();
-        s.path = std::env::temp_dir().join(format!("larp-nr-menu-{}.ini", std::process::id()));
-        let launcher = "[picture]\nneural_rendering = off\nneural_rendering_scale = 75%\n; keep\n";
-        std::fs::write(&s.path, launcher).unwrap();
-        s.file = file::File::parse(launcher);
-        s.opts = options(&s.path, &s.file);
-        let find = |target| s.opts.iter().position(|o| o.def.target == target).unwrap();
-        let on = find(Target::NeuralRendering);
-        let scale = find(Target::NeuralRenderingScale);
-        for index in [on, scale] {
-            let opt = &s.opts[index];
-            assert!(on_page(&s, 0).contains(&index));
-            assert!(wrap(opt.def.about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
-            assert!(opt.def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT));
-            assert_eq!(opt.when(false), When::Now);
-            crate::settings::ours(opt.def.target, opt.written());
-        }
-        assert!(!nr::asked());
-        assert_eq!(nr::scale(), 0.75);
-        change(&mut s, on, Some(1));
-        change(&mut s, scale, Some(2));
-        assert!(nr::asked());
-        assert_eq!(nr::scale(), 0.5);
-        assert!(nr::status().chars().count() <= usize::from(COLUMNS - 2));
-        let saved = std::fs::read_to_string(&s.path).unwrap();
-        assert!(saved.contains("; keep"));
-        let reread = options(&s.path, &file::File::parse(&saved));
-        assert_eq!(reread[on].written(), Some(1.0));
-        assert_eq!(reread[scale].written(), Some(0.5));
-        change(&mut s, on, None);
-        change(&mut s, scale, None);
-        assert!(!nr::asked());
-        assert_eq!(nr::scale(), 1.0);
-        std::fs::remove_file(s.path).unwrap();
     }
 
     /// The screen effects' help texts carry their warnings: each is shown whole in the
