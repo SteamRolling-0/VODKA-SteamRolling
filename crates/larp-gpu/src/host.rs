@@ -2642,6 +2642,9 @@ pub(crate) struct HostList {
     /// Title barriers can be replayed on a submission prelude when the
     /// list only records barriers and no depth-twin work or other commands.
     barrier_batches: Mutex<Vec<crate::barriers::Batch>>,
+    /// Enhanced barriers accumulated until the next command-ordering boundary.
+    pending_barriers: Mutex<crate::barriers::Batch>,
+    has_pending_barriers: std::sync::atomic::AtomicBool,
     /// A logically closed title recording whose worker left the native list
     /// open. Only the submitter can append commands after that handoff.
     pending_close: std::sync::atomic::AtomicBool,
@@ -8345,6 +8348,8 @@ impl Host {
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 synced_twin: Mutex::new(None),
                 barrier_batches: Mutex::default(),
+                pending_barriers: Mutex::default(),
+                has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicU16::new(0),
                 _alive: Counted::new(),
@@ -12991,6 +12996,7 @@ impl HostList {
     }
 
     fn close_native(&self) {
+        self.flush_pending_barriers();
         if self.has_gpu_work() {
             crate::cardzones::close(self);
         } else {
@@ -13088,6 +13094,8 @@ impl HostList {
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
     fn clear(&self) {
+        self.has_pending_barriers.store(false, Ordering::Relaxed);
+        self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
@@ -13177,6 +13185,37 @@ impl HostList {
     #[inline(always)]
     pub(crate) fn note_gpu_work(&self) {
         self.note_gpu_commands(|| false);
+    }
+
+    /// Queue compatible enhanced barriers; conflicting batches are emitted
+    /// immediately so no transition or ordering boundary can be reordered.
+    pub(crate) fn queue_barriers(
+        &self,
+        globals: &[crate::barriers::Global],
+        textures: &[crate::barriers::Texture],
+    ) {
+        let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+        if !pending.try_merge(globals, textures) {
+            std::mem::take(&mut *pending).record(&self.list7);
+            let _ = pending.try_merge(globals, textures);
+        }
+        self.has_pending_barriers.store(true, Ordering::Relaxed);
+    }
+
+    /// Emit any coalesced barriers before a command that must observe them.
+    #[inline(always)]
+    pub(crate) fn flush_pending_barriers(&self) {
+        if !self.has_pending_barriers.load(Ordering::Relaxed) {
+            return;
+        }
+        if !self.has_pending_barriers.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let batch = {
+            let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *pending)
+        };
+        batch.record(&self.list7);
     }
 
     /// Only known read-only work can retain a synchronized depth region.
