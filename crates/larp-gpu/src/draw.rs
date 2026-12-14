@@ -5031,7 +5031,7 @@ impl State {
                     // The copy the slot shows (`buffer_copy`), not the one
                     // the view's range alone would find.
                     crate::descriptor::host::buffer_copy_watched(view).ok().flatten().map(|(found, watch)| {
-                        let copy = found.map(|((shadow, address, len), _)| {
+                        let copy = found.map(|(shadow, address, len)| {
                             #[cfg(feature = "diagnostics")]
                             if host.shows(index, &shadow.buffer) == Some(false) {
                                 HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
@@ -7651,7 +7651,7 @@ impl State {
                     as_constants();
                     return Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
                 }
-                Got::Gone => None,
+                Got::Unavailable | Got::Gone => None,
             },
             _ => {
                 let view = decoded_view(decoded);
