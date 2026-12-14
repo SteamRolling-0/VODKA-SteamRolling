@@ -18925,7 +18925,8 @@ mod lazy_touch_and_submit_tests {
 
     #[test]
     fn inline_declared_ranges_merge_overlaps_and_touching_spans() {
-        let mut ranges = DeclaredRanges::from([
+        let mut ranges = DeclaredRanges::new();
+        ranges.extend([
             (8usize, 12usize),
             (30, 40),
             (0, 4),
