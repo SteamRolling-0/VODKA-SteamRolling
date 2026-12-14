@@ -2310,12 +2310,22 @@ fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool
     }
 }
 
+/// Index the sparse-heap ordering once per compaction pass. The first
+/// occurrence wins if an allocator ever reports a duplicate heap ID.
+fn heap_ranks(sparse: &[u64]) -> HashMap<u64, usize> {
+    let mut ranks = HashMap::with_capacity(sparse.len());
+    for (rank, &heap) in sparse.iter().enumerate() {
+        ranks.entry(heap).or_insert(rank);
+    }
+    ranks
+}
+
 fn compact(m: &mut Mips, sparse: &[u64]) {
     let Some(host) = crate::host::host() else { return };
-    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
+    let ranks = heap_ranks(sparse);
     // Kept textures there go first: nothing shows them.
     let frame = crate::frame::current();
-    let dropped = m.store.drop_where(frame, |s| rank(s.hosted.heap()).is_some());
+    let dropped = m.store.drop_where(frame, |s| ranks.contains_key(&s.hosted.heap()));
     COMPACTED[2].fetch_add(dropped, Relaxed);
     // The shown textures there, by texture: the handles showing each.
     struct Group {
@@ -2329,7 +2339,7 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
     for (index, slot) in m.slots.iter().enumerate() {
         let Some(r) = slot.record.as_ref() else { continue };
         let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
-        let Some(at) = rank(hosted.heap()) else { continue };
+        let Some(&at) = ranks.get(&hosted.heap()) else { continue };
         let key = Arc::as_ptr(hosted);
         let movable = r.changes.is_empty()
             && hosted.settled()
@@ -3727,6 +3737,27 @@ mod going_tests {
 
         assert_eq!(retire_going(&mut going, 1, 13), 100);
         assert_eq!(going, VecDeque::from([(1, 11, 200)]));
+    }
+}
+
+#[cfg(test)]
+mod compaction_rank_tests {
+    use super::heap_ranks;
+
+    #[test]
+    fn heap_rank_index_preserves_sparse_order_and_first_match() {
+        let sparse = [0x90, 0x30, 0x70, 0x90];
+        let ranks = heap_ranks(&sparse);
+        assert_eq!(ranks.len(), 3);
+        assert_eq!(ranks.get(&0x90), Some(&0));
+        assert_eq!(ranks.get(&0x30), Some(&1));
+        assert_eq!(ranks.get(&0x70), Some(&2));
+        assert_eq!(ranks.get(&0x11), None);
+    }
+
+    #[test]
+    fn empty_sparse_heap_list_has_no_candidates() {
+        assert!(heap_ranks(&[]).is_empty());
     }
 }
 
