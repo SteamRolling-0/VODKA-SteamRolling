@@ -5396,22 +5396,45 @@ pub(crate) fn in_null_page(address: u64) -> bool {
     address < NULL_PAGE
 }
 
-/// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
-/// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
-/// or `None` if it could not be made.
+/// A failed resource make is retried on a later frame, rather than
+/// being cached as a permanent process-wide failure. Two successful asks
+/// racing may both make; OnceLock retains one and drops the unused resource.
+fn kept_once<T>(
+    cell: &std::sync::OnceLock<T>,
+    failed: &std::sync::atomic::AtomicU64,
+    frame: u64,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<&T> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some(kept) = cell.get() {
+        return Some(kept);
+    }
+    if failed.load(Relaxed) == frame.saturating_add(1) {
+        return None;
+    }
+    let Some(made) = make() else {
+        failed.store(frame.saturating_add(1), Relaxed);
+        return None;
+    };
+    Some(cell.get_or_init(|| made))
+}
+
+/// A buffer of zeros of 64 KiB, made at the first ask that succeeds:
+/// what a root view at a null address reads ([`NULL_PAGE`]). A failed
+/// allocation is retried in a later frame. Its GPU address, or `None` if
+/// this ask could not make it.
 pub(crate) fn zeros() -> Option<u64> {
-    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
-    ZEROS
-        .get_or_init(|| {
-            // A committed resource starts zeroed.
-            let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
-            crate::host::name(&buffer, || "zeros for views at a null address".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some((buffer, gpu))
-        })
-        .as_ref()
-        .map(|z| z.1)
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
+        // A committed resource starts zeroed.
+        let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
+        crate::host::name(&buffer, || "zeros for views at a null address".into());
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Some((buffer, gpu))
+    })
+    .map(|z| z.1)
 }
 
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in
@@ -7781,5 +7804,37 @@ mod final_refresh_piece_scratch_tests {
         let mut pieces = Vec::new();
         assert!(append_final_refresh_pieces(&mut pieces, (10, 20), Some(Vec::new())));
         assert!(pieces.is_empty());
+    }
+}
+
+
+#[cfg(test)]
+mod kept_once_tests {
+    use super::kept_once;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::OnceLock;
+
+    #[test]
+    fn failed_make_is_suppressed_for_one_frame_then_retried_and_kept() {
+        let cell = OnceLock::new();
+        let failed = AtomicU64::new(0);
+        let attempts = AtomicUsize::new(0);
+
+        assert!(kept_once(&cell, &failed, 10, || {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            None::<u32>
+        }).is_none());
+        assert!(kept_once(&cell, &failed, 10, || {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Some(11u32)
+        }).is_none(), "do not retry repeatedly in the same frame");
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+
+        assert_eq!(*kept_once(&cell, &failed, 11, || {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Some(42u32)
+        }).unwrap(), 42);
+        assert_eq!(*kept_once(&cell, &failed, 12, || panic!("a kept value must not be remade")).unwrap(), 42);
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
     }
 }
