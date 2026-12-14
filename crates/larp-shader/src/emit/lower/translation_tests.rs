@@ -501,9 +501,11 @@ mod scalar_buffer_load_tests {
     /// on unrelated descriptor-lowering details.
     fn dxil_named_call_count(dxil: &[u8], name: &str) -> usize {
         let mut function_id = None;
+        let mut symbols = Vec::new();
         dxil_records(dxil, |block, code, ops| {
             if block == 14 && code == 1 && ops.len() > 1 {
                 let symbol: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                symbols.push((ops[0], symbol.clone()));
                 if symbol == name {
                     function_id = Some(ops[0]);
                 }
@@ -513,8 +515,6 @@ mod scalar_buffer_load_tests {
         let mut calls = 0;
         let mut call_records = Vec::new();
         dxil_records(dxil, |block, code, ops| {
-            // LLVM 3.7 CALL records store [attributes, calling convention,
-            // function type, callee value, arguments...].
             if block == 12 && code == 34 {
                 call_records.push(ops.to_vec());
                 if ops.get(3) == Some(&function_id) {
@@ -524,7 +524,8 @@ mod scalar_buffer_load_tests {
         });
         assert!(
             calls != 0,
-            "no decoded call to {name:?} (function value {function_id}); CALL records: {call_records:?}"
+            "no decoded call to {name:?} (symbol value {function_id}); symbols: {symbols:?};              call operands [2..5]: {:?}",
+            call_records.iter().map(|r| r.get(2..6).unwrap_or(&[])).collect::<Vec<_>>()
         );
         calls
     }
