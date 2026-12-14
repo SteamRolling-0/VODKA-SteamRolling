@@ -1735,7 +1735,6 @@ fn relocated(
 /// level 0 is, where that is not the texture's own ([`Range::shifted`]).
 /// The bytes detiled are counted in `count`. With `hashes`, each piece
 /// detiled is hashed ([`Detiled::hashes`]).
-#[allow(clippy::too_many_arguments)]
 /// Groups parts by slice with inline storage for the common small array case.
 /// The single-slice fast path moves the input batch directly into one group;
 /// larger slice counts spill to the shared inline-to-hash index and are sorted
@@ -1777,6 +1776,7 @@ fn group_by_slice<T>(
     grouped
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detile(
     shape: &Shape,
     hosted: &Arc<Hosted>,
