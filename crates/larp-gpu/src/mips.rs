@@ -2428,7 +2428,22 @@ pub(crate) fn kept_bytes() -> u64 {
 /// heaps), and the D3D12 spec forbids `SetResidencyPriority` on placed resources
 /// (triggers `DXGI_ERROR_INVALID_CALL` 0x887A0001 when VRAM crosses threshold).
 pub(crate) fn submission() {
-    check_compaction();
+    static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
+        return;
+    }
+    with_mips(|m| m.store.trim());
+    if compact_enabled() {
+        check_compaction();
+    }
+}
+
+/// Whether texture compaction runs; enabled by default and opt-out with
+/// `LARP_COMPACT_TEXTURES=0` for a matched A/B comparison.
+fn compact_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_COMPACT_TEXTURES").as_deref() != Ok("0"))
 }
 
 // ---------------------------------------------------------------------------
@@ -2460,10 +2475,9 @@ pub(crate) fn submission() {
 // (`object_asked`: the object has the texture itself) and its upload has
 // gone. Textures of several planes are left where they are.
 //
-// By default, submit places textures under pressure, outside the handles
-// lock. LARP_COMPACT_TEXTURES=worker tests background placement under the
-// same pressure policy. Both publish on submit. 0 disables compaction,
-// and always forces fragmentation checks even without pressure.
+// By default, submit checks fragmentation under card pressure, outside the
+// handles lock. LARP_COMPACT_TEXTURES=0 opts out; "always" forces checks
+// even when the card is below its budget target.
 
 /// The most bytes and textures moved at one look.
 const COMPACT_MOST_BYTES: u64 = 32 << 20;
