@@ -167,6 +167,8 @@ impl<T> std::ops::Deref for Apart<T> {
 struct Heap {
     /// Held for its slots.
     _heap: ID3D12DescriptorHeap,
+    // Retirements can write null descriptors after the original HostHeap drops.
+    shadow: super::host::ViewShadow,
     cpu: usize,
     step: usize,
     /// The heap's slot of staging slot 0 (the region's first slot in the
@@ -203,16 +205,18 @@ static REGION: Apart<OnceLock<Heap>> = Apart(OnceLock::new());
 /// apart) hold the staged views; its table of raw view shifts is
 /// `shifts`. The first view heap made gives them; a later one is told
 /// nothing.
-pub(crate) fn use_region(
+pub(super) fn use_region(
     heap: &ID3D12DescriptorHeap,
     cpu: usize,
     step: u32,
     base: u32,
     slots: u32,
     shifts: Option<Arc<super::host::Shifts>>,
+    shadow: &super::host::ViewShadow,
 ) {
     let made = REGION.set(Heap {
         _heap: heap.clone(),
+        shadow: shadow.clone(),
         cpu: cpu + base as usize * step as usize,
         step: step as usize,
         next: Apart(AtomicU32::new(0)),
@@ -245,9 +249,14 @@ pub(crate) fn numbered(index: u32) -> Option<usize> {
     index.checked_sub(heap.base).filter(|&n| n < heap.slots).map(|n| n as usize)
 }
 
-/// Where staging slot `slot` is.
-fn cpu(heap: &Heap, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.cpu + slot as usize * heap.step }
+/// Borrow both heaps and the matching metadata for this staged write.
+fn target(heap: &Heap, slot: u32) -> super::host::StagedTarget<'_> {
+    super::host::StagedTarget {
+        visible: D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.cpu + slot as usize * heap.step },
+        shadow: &heap.shadow,
+        index: heap.base + slot,
+        shifts: heap.shifts.as_deref(),
+    }
 }
 
 /// A host view in a staging slot, with the host resource it shows. Its
@@ -557,7 +566,7 @@ impl Drop for Ended {
         {
             for f in &framed {
                 // Per-frame views describe placed memory inline. Their title object is never needed.
-                super::host::null_for(&f.view, cpu(heap, f.slot));
+                super::host::null_for(&f.view, target(heap, f.slot));
                 super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
                 heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
@@ -985,7 +994,7 @@ impl Drop for Kept {
         {
             // Staged::drop publishes the slot to other threads and retires the resource.
             // Replace the descriptor while we still own both.
-            super::host::null_for_retired(&self.view, cpu(heap, self.staged.slot), resource);
+            super::host::null_for_retired(&self.view, target(heap, self.staged.slot), resource);
             super::host::write_shift(heap.shifts.as_deref(), self.staged.index, 0);
         }
     }
@@ -2020,7 +2029,7 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
         count(N::Direct);
         return Err(Got::Direct(view));
     };
-    let at = cpu(heap, slot);
+    let at = target(heap, slot);
     // Before the making: a change it does not see comes after.
     let stamp = SEQ.load(SeqCst);
     let null = of_nothing(&view);
@@ -2405,21 +2414,62 @@ fn range(view: &View) -> Option<(u64, u64)> {
     }
 }
 
-/// Every [`SWEEP_FRAMES`] frames: lets go of the kept views no list used
+/// Striped cleanup adapted from @frizzynero's Whiskey v0.1.1. Claim the
+/// elapsed frames together so a skipped frame can't strand a page or shard.
+/// A gap of a whole cycle needs just one full pass, as does the control.
+struct Sweep {
+    first: usize,
+    count: usize,
+}
+
+impl Sweep {
+    fn claim(swept: &AtomicU64, frame: u64, striped: bool) -> Option<Self> {
+        let last = swept.load(Relaxed);
+        let elapsed = frame.saturating_sub(last);
+        let interval = if striped { 1 } else { SWEEP_FRAMES };
+        if elapsed < interval {
+            return None;
+        }
+        // This only assigns work. Entries and maps keep their own synchronization.
+        swept.compare_exchange(last, frame, Relaxed, Relaxed).ok()?;
+        Some(Self {
+            first: ((last + 1) % SWEEP_FRAMES) as usize,
+            count: elapsed.min(SWEEP_FRAMES) as usize,
+        })
+    }
+
+    fn visits(&self, index: usize) -> bool {
+        let stripes = SWEEP_FRAMES as usize;
+        (index + stripes - self.first) % stripes < self.count
+    }
+}
+
+/// Keep the removed views alive until the caller has dropped the shard
+/// and range locks and can pass them to the usual list retirement queue.
+fn take_idle<T>(shared: &mut Map<T>, now: u64, used: impl Fn(&T) -> u64) -> Vec<T> {
+    let idle: Vec<_> = shared
+        .iter()
+        .filter(|(_, view)| used(view) + IDLE_FRAMES < now)
+        .map(|(key, _)| *key)
+        .collect();
+    idle.into_iter().filter_map(|key| shared.remove(&key)).collect()
+}
+
+/// Once per cycle for each page and shard: lets go of the kept views no list used
 /// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
 /// the sets of threads that make views no more. Called before a submission
 /// starts, by the thread that submits.
 pub(crate) fn sweep() {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
+    static STRIPED: OnceLock<bool> = OnceLock::new();
+    let striped = *STRIPED
+        .get_or_init(|| std::env::var_os("LARP_STRIPED_SWEEP").is_some_and(|v| v == "1"));
     let frame = crate::frame::current();
-    let last = SWEPT.load(Relaxed);
-    if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
-        return;
-    }
+    let Some(sweep) = Sweep::claim(&SWEPT, frame, striped) else { return };
     let now = frame + 1;
     let mut ended: Vec<Ended> = Vec::new();
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
-        for (p, page) in table.0.iter().enumerate() {
+        for (p, page) in table.0.iter().enumerate().filter(|(p, _)| sweep.visits(*p)) {
             let Some(page) = page.get() else { continue };
             if page.live.load(Acquire) == 0 {
                 continue;
@@ -2462,20 +2512,18 @@ pub(crate) fn sweep() {
             }
         }
     }
-    for shared in &SHARED {
+    for (i, shared) in SHARED.iter().enumerate() {
+        if !sweep.visits(i) {
+            continue;
+        }
         // (Retired and let go after the locks.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
         if let Some(shared) = shared.write().unwrap_or_else(|e| e.into_inner()).as_mut()
             && !shared.is_empty()
         {
-            let idle: Vec<u64> = shared
-                .iter()
-                .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
-                .map(|(key, _)| *key)
-                .collect();
-            if !idle.is_empty() {
-                gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
+            gone = take_idle(shared, now, |view| view.used.load(Relaxed));
+            if !gone.is_empty() {
                 if gone.iter().any(|view| view.range.is_some())
                     && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
                 {
@@ -2489,6 +2537,9 @@ pub(crate) fn sweep() {
         drop(unindexed);
     }
     retire_all(ended);
+    if !sweep.visits(0) {
+        return;
+    }
     // Threads that make views of per-frame memory no more: their sets end.
     let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for mine in mines {
@@ -2889,6 +2940,9 @@ mod tests {
         let host = crate::host::host().expect("D3D12 device");
         let views = crate::descriptor::test_view_heap();
         views.host().expect("shader-visible view heap");
+        // Staging alone must keep both heaps and the shift buffer alive
+        // through construction and retirement, even after HostHeap drops.
+        drop(views);
         let heap = heap().unwrap();
         let shifts = heap.shifts.as_deref().expect("raw view shifts");
         let buffer = host.uav_buffer(crate::hostmem::Pool::Bind, 256).unwrap();
@@ -2930,7 +2984,7 @@ mod tests {
             // With neither a title object nor a dimension, null_for always writes 2D.
             let (mut kept, _) = make_kept(View::Unordered(0, 0, None), 0).ok().unwrap();
             let Staged { slot, index, .. } = kept.staged;
-            let at = cpu(heap, slot).ptr;
+            let at = target(heap, slot).visible.ptr;
             assert_eq!(
                 LAST_NULL_UAV.take(),
                 Some((at, D3D12_UAV_DIMENSION_TEXTURE2D))

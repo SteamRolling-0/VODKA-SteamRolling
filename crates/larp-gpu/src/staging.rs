@@ -1,8 +1,8 @@
 //! Upload memory for bytes the CPU sends to buffers in the card's memory.
 //! A user cuts a piece of `n` bytes, writes the bytes into it, and queues a
 //! copy out of it; the submission that takes the copy marks the piece taken
-//! by its number. Pieces are cut from arenas of [`ARENA`] bytes, and an arena
-//! is cut from again once nothing waits in it and the highest submission
+//! by its number. Pieces append to unused bytes of [`ARENA`]-byte arenas.
+//! An arena rewinds only once nothing waits in it and the highest submission
 //! that took a piece of it has finished. A piece of more than
 //! [`ARENA_PIECE_MOST`] bytes is an upload buffer of its own, which the
 //! caller retires once its copy is on a queue.
@@ -17,8 +17,8 @@
 //! and none is free, or the piece is a buffer of its own, it says what is
 //! wanted ([`Want`]). The user lets its lock go, has it made
 //! ([`Want::make`]), takes the lock again and cuts the piece from what was
-//! made ([`Staging::cut_with`]). Arenas are only ever added: one made by a
-//! thread that another thread's arena overtook meanwhile is a spare.
+//! made ([`Staging::cut_with`]). If another thread supplied an arena
+//! meanwhile, the extra one is a spare until reused or trimmed.
 //!
 //! What the users keep for it: a piece's bytes are read and its copy queued
 //! in one section of the user's lock, the cut included, so that a later
@@ -57,11 +57,22 @@ struct Arena<B = ID3D12Resource> {
     usage: Usage,
 }
 
+impl<B> Arena<B> {
+    fn append(&mut self, piece: u64) -> u64 {
+        let at = self.used;
+        debug_assert!(at + piece <= ARENA);
+        self.used += piece;
+        self.usage.waiting += 1;
+        self.usage.idle_since = None;
+        at
+    }
+}
+
 #[derive(Default)]
 struct Usage {
     /// Pieces cut and not yet taken by a submission.
     waiting: u32,
-    /// The highest submission that took a piece of it: it is used again
+    /// The highest submission that took a piece of it: it can rewind
     /// once that one has finished and nothing waits in it.
     sent_in: u64,
     idle_since: Option<u64>,
@@ -95,6 +106,66 @@ pub(crate) struct Staging<B = ID3D12Resource> {
 unsafe impl<B: Send> Send for Staging<B> {}
 
 impl<B> Staging<B> {
+    /// Adapted from @frizzynero's Whiskey v0.1.1. When the current arena
+    /// fills, prefer the tightest unused tail over restarting a free arena.
+    /// A waiting or in-flight prefix is never rewound, even for an exact fit.
+    fn next_arena(&mut self, piece: u64, finished: u64, tails: bool) -> Option<usize> {
+        if tails
+            && let Some((i, _)) = self
+                .arenas
+                .iter()
+                .enumerate()
+                .filter_map(|(i, slot)| {
+                    let a = slot.as_ref()?;
+                    (!a.usage.reusable(finished) && a.used + piece <= ARENA).then_some((i, a.used))
+                })
+                .max_by_key(|&(_, used)| used)
+        {
+            return Some(i);
+        }
+        let i = self
+            .arenas
+            .iter()
+            .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)))?;
+        self.arenas[i].as_mut().unwrap().used = 0;
+        Some(i)
+    }
+
+    fn has_room(&self, piece: u64) -> bool {
+        self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
+    }
+
+    /// Select backing for the aligned cut. Keep the original length for
+    /// a dedicated allocation if an arena cannot be made.
+    fn prepare_cut(&mut self, len: u64) -> Result<u64, Want> {
+        let (name, made) = (self.name, self.made);
+        let want = |own| Want { len, own, name, made };
+        if len > ARENA_PIECE_MOST {
+            return Err(want(true));
+        }
+        let piece = len.max(1).next_multiple_of(16);
+        if !self.has_room(piece) {
+            static TAILS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let tails = *TAILS
+                .get_or_init(|| std::env::var_os("LARP_UPLOAD_TAILS").is_some_and(|v| v == "1"));
+            let Some(i) = self.next_arena(piece, crate::host::finished(), tails) else {
+                return Err(want(false));
+            };
+            self.current = Some(i);
+        }
+        Ok(piece)
+    }
+
+    /// Submission `number` takes one piece of `arena`. Only the highest
+    /// submission's completion, with no waiting pieces, permits a rewind.
+    pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
+        if let Some(i) = arena {
+            let usage = &mut self.arenas[i].as_mut().unwrap().usage;
+            usage.waiting = usage.waiting.saturating_sub(1);
+            usage.sent_in = usage.sent_in.max(number);
+        }
+    }
+
     /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
     /// Keeps the current arena ready for the next cut. The caller drops the
     /// returned buffers outside its lock.
@@ -138,24 +209,7 @@ impl Staging {
     /// memory not yet made, what is wanted, which the caller makes with its
     /// lock let go and cuts from with [`Staging::cut_with`].
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
-        let (name, made) = (self.name, self.made);
-        let want = |own| Want { len, own, name, made };
-        if len > ARENA_PIECE_MOST {
-            return Err(want(true));
-        }
-        let piece = len.max(1).next_multiple_of(16);
-        if !self.has_room(piece) {
-            let finished = crate::host::finished();
-            let free = self
-                .arenas
-                .iter()
-                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
-            let Some(i) = free else {
-                return Err(want(false));
-            };
-            self.arenas[i].as_mut().unwrap().used = 0;
-            self.current = Some(i);
-        }
+        let piece = self.prepare_cut(len)?;
         Ok(self.cut_current(piece))
     }
 
@@ -205,32 +259,14 @@ impl Staging {
         }
     }
 
-    fn has_room(&self, piece: u64) -> bool {
-        self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
-    }
-
     /// A piece of `piece` bytes (on 16) from the current arena, which has
     /// room for it.
     fn cut_current(&mut self, piece: u64) -> Piece {
         let i = self.current.expect("an arena with room is current");
         let a = self.arenas[i].as_mut().unwrap();
-        let at = a.used;
-        a.used += piece;
-        a.usage.waiting += 1;
-        a.usage.idle_since = None;
+        let at = a.append(piece);
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
-    }
-
-    /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
-    /// submission `number`: the arena is used again once that one has
-    /// finished. Nothing for a buffer of its own.
-    pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
-        if let Some(i) = arena {
-            let usage = &mut self.arenas[i].as_mut().unwrap().usage;
-            usage.waiting = usage.waiting.saturating_sub(1);
-            usage.sent_in = usage.sent_in.max(number);
-        }
     }
 }
 
@@ -294,6 +330,15 @@ pub(crate) struct Made {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn arena(id: usize, left: u64, waiting: u32, sent_in: u64) -> Option<Arena<usize>> {
+        Some(Arena {
+            buffer: id,
+            data: std::ptr::null_mut(),
+            used: ARENA - left,
+            usage: Usage { waiting, sent_in, idle_since: None },
+        })
+    }
 
     #[test]
     fn close_upload_retries_only_a_failed_arena_at_exact_size() {

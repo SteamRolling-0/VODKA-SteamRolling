@@ -105,8 +105,6 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Write and flush a private sibling file without replacing the destination.
-/// Callers can validate that the source has not changed before persisting it.
 pub fn stage_write(path: &Path, data: &[u8]) -> Result<tempfile::NamedTempFile> {
     use std::io::Write;
     let parent = path

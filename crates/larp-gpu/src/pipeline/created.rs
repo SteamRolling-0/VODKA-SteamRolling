@@ -823,6 +823,35 @@ pub(crate) struct Listed {
     state: Option<Rc<Stream>>,
 }
 
+#[cfg(test)]
+pub(super) fn replay_record(record: &Record) -> Listed {
+    listed(&record.body(), &mut HashMap::new()).unwrap()
+}
+
+/// Adapted from @frizzynero's Whiskey v0.1.1. A previous draw predicts
+/// alternate state only for the *entire* ordered set of graphics stages.
+/// Collect families before selecting so a late draw can seed an earlier
+/// creation. Borrow the names and return only bounded, distinct PSO keys.
+pub(super) fn sibling_keys(list: &[Listed], drawn: &HashSet<String>, limit: usize) -> HashSet<String> {
+    if limit == 0 || drawn.is_empty() {
+        return HashSet::new();
+    }
+    let families: HashSet<_> = list.iter()
+        .filter(|r| r.shaders.iter().any(|(stage, _)| *stage == "pixel") && drawn.contains(&r.key()))
+        .map(|r| r.shaders.as_slice())
+        .collect();
+    let mut keys = HashSet::new();
+    for record in list {
+        if families.contains(record.shaders.as_slice()) {
+            let key = record.key();
+            if !drawn.contains(&key) && keys.insert(key) && keys.len() == limit {
+                break;
+            }
+        }
+    }
+    keys
+}
+
 /// The reader shares byte-identical streams within one file. A pending
 /// pipeline keeps the decoded state alive. The index only needs a weak
 /// reference so a key lookup alone never pins a full description.

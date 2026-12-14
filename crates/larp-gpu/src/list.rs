@@ -2815,6 +2815,10 @@ extern "system" fn execute_indirect(
     if ran {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    if !matches!(args, [[_, ..]]) {
+        crate::pipeline::note_why(format!("unsupported indirect signature {args:?}"));
+    }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     thread_local! {
         static RECENT: [std::cell::Cell<Option<usize>>; 16] = const { [const { std::cell::Cell::new(None) }; 16] };
@@ -3248,6 +3252,11 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
+
+/// Configured Windows priority of the list translators, without starting them.
+pub fn translator_priority() -> i32 {
+    thin::priority()
+}
 
 /// Whether list calls are written down and translated by threads of ours
 /// (`LARP_DEFER_LISTS=1`/`auto`).

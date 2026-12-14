@@ -95,6 +95,8 @@ pub(crate) fn on() -> bool {
 }
 
 mod adapt;
+mod trace;
+use trace::RecordingTrace;
 
 /// `LARP_DEFER_LISTS=auto` ([`adapt`]).
 static AUTO: OnceLock<bool> = OnceLock::new();
@@ -306,7 +308,7 @@ impl Front {
                 inner.refs.extend(refs);
             }
             let newly_scheduled = !std::mem::replace(&mut inner.scheduled, true);
-            if newly_scheduled && let Some(t) = &mut inner.trace {
+            if newly_scheduled && let Some(t) = inner.trace_mut() {
                 t.queued = Some(std::time::Instant::now());
             }
             newly_scheduled
@@ -521,8 +523,14 @@ fn trace_us() -> u64 {
 }
 
 
-/// Lists of ours no recording uses.
-static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Maximum cached back-lists per host list type (`[0]` direct, `[1]` compute):
+/// `BACKS_MOST * 2 <= 96` total (NOT Whiskey's 512) so idle lists never hoard
+/// `Pool::Bind` / allocator VRAM.
+const BACKS_MOST: usize = 48;
+
+/// Lists of ours no recording uses, split by host command list type:
+/// `[0]` direct, `[1]` compute (`kind == 2`).
+static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
 
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
@@ -584,7 +592,7 @@ impl RecordingTrace {
 
 #[derive(Default)]
 struct Inner {
-    trace: Option<Box<RecordingTrace>>,
+    trace: Option<Arc<RecordingTrace>>,
     /// Keep translated chunks in front of the pending ones. Commands can
     /// name places in their buffers until CLOSE.
     chunks: Vec<Vec<u64>>,
@@ -604,6 +612,12 @@ struct Inner {
 }
 
 impl Inner {
+    // Only a completed recording can have a reader. Keep its snapshot stable
+    // even if a stream unexpectedly has more work after CLOSE.
+    fn trace_mut(&mut self) -> Option<&mut RecordingTrace> {
+        self.trace.as_mut().map(Arc::make_mut)
+    }
+
     fn needs_wake(&self, closed: bool, waiters: &std::sync::atomic::AtomicU32) -> bool {
         self.progress_waiters != 0 || (closed && waiters.load(Acquire) != 0)
     }
@@ -660,7 +674,7 @@ impl Recording {
         Recording {
             kind,
             inner: Mutex::new(Inner {
-                trace: (trace_us() != 0).then(Box::<RecordingTrace>::default),
+                trace: (trace_us() != 0).then(Arc::<RecordingTrace>::default),
                 ..Inner::default()
             }),
             done: AtomicBool::new(false),
@@ -769,8 +783,8 @@ impl Recording {
     fn run(self: &Arc<Self>, worker: bool) -> Option<Arc<Self>> {
         let mut completed = 0usize;
         let mut prev: Option<(Vec<u64>, bool, Option<SlowCommand>)> = None;
-        let tracing = trace_us() != 0;
-        let mut chunk_us = 0u64;
+        let mut tracing = false;
+        let mut timing = None;
         let mut back: This = std::ptr::null();
         loop {
             let (chunk, wake_done) = {
@@ -824,7 +838,7 @@ impl Recording {
                         {
                             // Exchange one active recording for one queued one.
                             // The number of runnable jobs has not changed.
-                            if let Some(t) = &mut inner.trace {
+                            if let Some(t) = inner.trace_mut() {
                                 t.queued = Some(std::time::Instant::now());
                                 t.handoffs += 1;
                             }
@@ -851,7 +865,8 @@ impl Recording {
                         }
                         return None;
                     };
-                    if let Some(t) = &mut inner.trace {
+                    if let Some(t) = inner.trace_mut() {
+                        tracing = true;
                         t.resume(std::time::Instant::now());
                     }
                     if inner.back == 0 {
@@ -870,7 +885,7 @@ impl Recording {
             let start = tracing.then(std::time::Instant::now);
             let (_calls, closed, slowest_command) = translate(back, &chunk, &self.abandoned, tracing);
             if let Some(start) = start {
-                chunk_us = start.elapsed().as_micros() as u64;
+                timing = Some(start.finish(calls, closed, worker));
             }
             prev = Some((chunk, closed, slowest_command));
         }
@@ -885,9 +900,9 @@ impl Drop for Recording {
                 // Left in the middle.
                 super::close(inner.back as This);
             }
-            const BACKS_MOST: usize = 256;
+            let pool = usize::from(compute_for(self.kind));
             let keep = {
-                let mut backs = held(&BACKS);
+                let mut backs = held(&BACKS[pool]);
                 (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
             };
             if !keep {
@@ -910,7 +925,7 @@ impl Drop for Recording {
 fn back_list(kind: u32) -> This {
     let compute = compute_for(kind);
     let kept = {
-        let mut backs = held(&BACKS);
+        let mut backs = held(&BACKS[usize::from(compute)]);
         let at = backs.iter().rposition(|&back| {
             // SAFETY: a list of ours nobody uses.
             let host = unsafe { &(*(back as *const List)).host };
@@ -976,10 +991,7 @@ fn thread_cores_for(value: Option<&str>) -> ThreadCores {
 
 fn start() {
     let n = threads();
-    let boost_prio = !matches!(
-        std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
-        Some("0" | "normal" | "off" | "NORMAL" | "OFF")
-    );
+    let boost_prio = priority() > 0;
     let cores = thread_cores_for(std::env::var("LARP_THIN_CORES").ok().as_deref());
     for i in 0..n {
         let worker = move || {
@@ -1222,26 +1234,28 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     }
     drop(priority);
     let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
-        slots.iter().flatten().filter_map(|r| {
-            let t = *held(&r.inner).trace.as_deref()?;
-            let finished = t.finished?;
-            (finished >= thin_t0).then_some((finished, t, r.translated.load(Acquire)))
-        }).max_by_key(|(finished, _, _)| *finished)
+        trace::last_done(&slots, thin_t0)
     } else {
         None
     };
-    let mut final_out = Vec::with_capacity(out.len());
+    // Resolve placeholders in submission order in the original output buffer.
+    // Only a missing translated list removes a slot, so written never passes i.
+    let mut written = 0;
     for (i, slot) in slots.into_iter().enumerate() {
-        match slot {
-            None => final_out.push(out[i]),
+        let list = match slot {
+            None => out[i],
             Some(recording) => {
                 let back = recording.back();
-                if !back.is_null() {
-                    final_out.push(back);
+                if back.is_null() {
+                    continue;
                 }
+                back
             }
-        }
+        };
+        out[written] = list;
+        written += 1;
     }
+    out.truncate(written);
     let total_us = thin_t0.elapsed().as_micros() as u64;
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
     if threshold != 0 && total_us >= threshold {
@@ -1266,7 +1280,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             );
         }
     }
-    final_out
+    out
 }
 
 /// Before the title rewrites a global block's table (once a frame): while the
@@ -2197,6 +2211,16 @@ const MINE: [(usize, *const ()); 56] = [
 mod scheduler_tests {
     use super::*;
 
+    #[test]
+    fn translator_priority_preserves_the_existing_normal_overrides() {
+        for asked in [None, Some("fast"), Some("Normal"), Some("")] {
+            assert_eq!(priority_for(asked), 1);
+        }
+        for asked in ["normal", "NORMAL", " normal ", "0", "off", "OFF"] {
+            assert_eq!(priority_for(Some(asked)), 0);
+        }
+    }
+
     fn job(required: bool) -> Arc<Recording> {
         let r = Arc::new(Recording::new(0));
         r.required.store(required, Release);
@@ -2354,20 +2378,6 @@ mod scheduler_tests {
         }
         assert!(!inner.has_pending());
         assert_eq!(inner.take_finished(), [vec![0], vec![11], vec![22]]);
-    }
-
-    #[test]
-    fn queue_time_counts_only_scheduled_intervals() {
-        use std::time::{Duration, Instant};
-        let start = Instant::now();
-        let mut t = RecordingTrace { queued: Some(start), ..Default::default() };
-        t.resume(start + Duration::from_micros(75));
-        t.resume(start + Duration::from_micros(100));
-        t.chunk(22);
-        t.chunk(49);
-        t.queued = Some(start + Duration::from_micros(200));
-        t.resume(start + Duration::from_micros(250));
-        assert_eq!((t.queue_us, t.translate_us, t.longest_chunk_us), (125, 71, 49));
     }
 }
 
@@ -2810,6 +2820,14 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+
+    #[test]
+    fn backs_cache_is_tightly_bounded_well_below_whiskey() {
+        // Direct + compute back-list cache stays <= 96 total (NOT Whiskey's 512)
+        // so idle back-lists cannot hoard Bind/upload VRAM.
+        assert!(super::BACKS_MOST <= 48);
+        assert!(super::BACKS_MOST * 2 <= 96);
     }
 }
 

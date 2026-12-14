@@ -278,7 +278,8 @@ pub fn view_slot_freed(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {
-        host.buffer_slot_freed(index);
+        let held = host.amd && crate::slotfree::active();
+        host.buffer_slot_freed(index, held);
     }
 }
 

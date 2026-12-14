@@ -2519,15 +2519,31 @@ pub(crate) fn kept_bytes() -> u64 {
 /// heaps), and the D3D12 spec forbids `SetResidencyPriority` on placed resources
 /// (triggers `DXGI_ERROR_INVALID_CALL` 0x887A0001 when VRAM crosses threshold).
 pub(crate) fn submission() {
-    static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-    let frame = crate::frame::current();
-    if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
-        return;
+    maintenance::submit(crate::frame::current());
+}
+
+mod maintenance;
+
+/// Never queue the submission behind a storage worker just to trim the
+/// cache (the contention described in MrHumanRebel's VODKA #947). A split
+/// submission can retry this frame. Store::release still enforces the cap
+/// on every insertion, and taking the required upload ops is independent.
+fn try_trim(mips: &Mutex<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
+    if last.load(Relaxed) == frame {
+        return false;
     }
-    with_mips(|m| m.store.trim());
-    if compact_enabled() {
-        check_compaction();
+    let mut guard = match mips.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    if last.swap(frame, Relaxed) == frame {
+        return false;
     }
+    if let Some(m) = guard.as_mut() {
+        m.store.trim();
+    }
+    true
 }
 
 /// Whether texture compaction runs; enabled by default and opt-out with
@@ -2573,7 +2589,7 @@ fn compact_enabled() -> bool {
 /// The most bytes and textures moved at one look.
 const COMPACT_MOST_BYTES: u64 = 32 << 20;
 const COMPACT_MOST_TEXTURES: usize = 48;
-/// The most sparse heaps looked at, and what a heap holds at most to be one
+/// Sparse heaps per allocator page, and what a heap holds at most to be one
 /// (thousandths of its size).
 const COMPACT_HEAPS: usize = 64;
 const SPARSE_MILLI: u64 = 500;
@@ -2610,38 +2626,76 @@ fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
     Some(u32::from(desc.MipLevels) * slices)
 }
 
-/// Heap statistics take allocator locks. Check pressure first and sample
-/// fragmentation without holding up streaming workers on the handles lock.
-/// The move itself always rechecks the live handles and the allocator.
-fn check_compaction() {
-    static COMPACT_ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let always = *COMPACT_ALWAYS.get_or_init(|| {
-        std::env::var("LARP_COMPACT_TEXTURES")
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("always"))
-    });
-    let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
-    let Some(card_over) = compaction_pressure(figures, always) else { return };
-    let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
-    let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
-    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
-        return;
-    }
-    let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
-    if sparse.is_empty() || free == 0 {
-        return;
-    }
-    // Under pressure we can retry on the next frame if a worker is
-    // publishing a change. Never stall a submission for optional upkeep.
-    if let Ok(mut guard) = MIPS.try_lock()
-        && let Some(m) = guard.as_mut()
-    {
-        compact(m, &sparse);
-    }
+fn current_compaction_mode() -> CompactionMode {
+    static MODE: OnceLock<CompactionMode> = OnceLock::new();
+    *MODE.get_or_init(|| compaction_mode(std::env::var("LARP_COMPACT_TEXTURES").ok().as_deref()))
 }
 
-fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool> {
+// Same-thread supplements to texheap::sparse and texheap::relocate.
+// Read immediately after the respective synchronous call. The shim
+// returns owned values only, never pointers into its heap table.
+unsafe extern "C" {
+    fn larp_d3d12ma_sparse_stats(pooled: *mut u64, taken: *mut u64, page: *mut u64, revisions: *mut u64, count: u64) -> i32;
+    #[cfg(test)]
+    fn larp_d3d12ma_sparse_page(scan: u64, count: u64, cap: u64) -> u64;
+    fn larp_d3d12ma_last_refusal() -> u32;
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Pressure {
+    level: u32,
+    over_target: bool,
+    at_budget: bool,
+}
+
+struct SparseHeaps {
+    ids: Vec<u64>,
+    page: usize,
+    // Indexed by candidate rank. Changes whenever a piece in that
+    // candidate's pool is allocated, moved or actually returned.
+    revisions: [u64; COMPACT_HEAPS],
+    pressure: Pressure,
+}
+
+fn movable_pools(pooled: u64, taken: u64, block: u64, destination_free: u64, over: bool) -> bool {
+    destination_free != 0 && crate::texheap::compaction_wanted(pooled, taken, block, over)
+}
+
+/// Heap statistics take allocator locks. Check pressure first and sample
+/// fragmentation without holding up streaming workers on the handles lock.
+fn sparse_heaps() -> Option<SparseHeaps> {
+    let always = match current_compaction_mode() {
+        CompactionMode::Off => return None,
+        CompactionMode::UnderPressure | CompactionMode::Worker => false,
+        CompactionMode::Always => true,
+    };
+    let figures = crate::cardmem::figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
+    let card_over = compaction_pressure(figures, always)?;
+    let (ids, free) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS)?;
+    if ids.is_empty() || free == 0 {
+        return None;
+    }
+    let (mut pooled, mut taken, mut page) = (0, 0, 0);
+    let mut revisions = [0; COMPACT_HEAPS];
+    // SAFETY: sparse returns at most COMPACT_HEAPS ids. The shim checks
+    // its own capacity before copying one revision per returned id.
+    let ok = unsafe { larp_d3d12ma_sparse_stats(&mut pooled, &mut taken, &mut page, revisions.as_mut_ptr(), ids.len() as u64) };
+    if ok == 0 || !movable_pools(pooled, taken, crate::texheap::block(), free, card_over) {
+        return None;
+    }
+    let pressure = Pressure {
+        level: crate::cardmem::pressure_level(),
+        over_target: card_over,
+        at_budget: figures.is_some_and(|(f, _)| f.used >= f.budget),
+    };
+    Some(SparseHeaps { ids, page: page as usize, revisions, pressure })
+}
+
+/// Arkenoz's VODKA #1008 moves the scan earlier. Only crossing the actual
+/// target relaxes the allocator's fragmentation requirement.
+fn compaction_pressure(figures: Option<(crate::cardmem::Figures, u64)>, always: bool) -> Option<bool> {
     match figures {
-        Some((used, target)) if always || used > target.saturating_sub(256 << 20) => Some(used > target),
+        Some((f, threshold)) if always || f.used > threshold => Some(f.used > f.target()),
         _ if always => Some(false),
         _ => None,
     }
@@ -4242,17 +4296,73 @@ mod compaction_rank_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::{compaction_pressure, kept_limit};
+    use super::{AtomicU64, CompactionMode, Mips, Mutex, Relaxed, compaction_mode, compaction_pressure, kept_limit, try_trim};
+    use crate::cardmem::{Figures, compaction_threshold_for};
+
+    #[test]
+    fn contended_trim_leaves_the_frame_available_for_a_split_submission() {
+        let mips = Mutex::new(Some(Mips::default()));
+        let last = AtomicU64::new(10);
+        let worker = mips.lock().unwrap();
+        assert!(!try_trim(&mips, &last, 11));
+        assert_eq!(last.load(Relaxed), 10);
+        drop(worker);
+        assert!(try_trim(&mips, &last, 11));
+        assert!(!try_trim(&mips, &last, 11));
+        assert!(try_trim(&mips, &last, 12));
+    }
 
     #[test]
     fn heap_scans_require_pressure_or_an_explicit_override() {
-        let target = 7000 << 20;
+        assert_eq!(compaction_mode(None), CompactionMode::UnderPressure);
+        for value in ["1", " SyNc ", "unknown"] {
+            assert_eq!(compaction_mode(Some(value)), CompactionMode::UnderPressure);
+        }
+        assert_eq!(compaction_mode(Some(" WoRkEr ")), CompactionMode::Worker);
+        assert_eq!(compaction_mode(Some("0")), CompactionMode::Off);
+        assert_eq!(compaction_mode(Some(" Always ")), CompactionMode::Always);
         assert_eq!(compaction_pressure(None, false), None);
         assert_eq!(compaction_pressure(None, true), Some(false));
-        assert_eq!(compaction_pressure(Some((target - (256 << 20), target)), false), None);
-        assert_eq!(compaction_pressure(Some((target - 1, target)), false), Some(false));
-        assert_eq!(compaction_pressure(Some((target + 1, target)), false), Some(true));
-        assert_eq!(compaction_pressure(Some((0, target)), true), Some(false));
+        let f = Figures { budget: 16 << 30, system: 16 << 30, used: 8 << 30 };
+        let threshold = compaction_threshold_for(f, false);
+        assert_eq!(compaction_pressure(Some((f, threshold)), false), None);
+        assert_eq!(compaction_pressure(Some((f, threshold)), true), Some(false));
+        let busy = Figures { used: 13 << 30, ..f };
+        assert_eq!(compaction_pressure(Some((busy, threshold)), false), Some(false));
+    }
+
+    #[test]
+    fn compaction_needs_both_movable_slack_and_compatible_destinations() {
+        use super::movable_pools;
+        const B: u64 = 32 << 20;
+        assert!(!movable_pools(8 * B, 4 * B, B, 0, true));
+        assert!(!movable_pools(8 * B, 6 * B, B, B, true));
+        assert!(!movable_pools(40 * B, 37 * B, B, B, false));
+        assert!(movable_pools(40 * B, 37 * B, B, B, true));
+        assert!(movable_pools(8 * B, 4 * B, B, B, false));
+    }
+
+    #[test]
+    fn compaction_wakes_past_the_placement_cap_but_still_requires_fragmentation() {
+        const B: u64 = 32 << 20;
+        let budget = 71 * (1 << 30) / 10;
+        let f = Figures { budget, system: budget, used: 0 };
+        let scan = |used, upscaler| {
+            compaction_pressure(Some((Figures { used, ..f }, compaction_threshold_for(f, upscaler))), false)
+        };
+        for upscaler in [false, true] {
+            let cap = compaction_threshold_for(f, upscaler);
+            assert_eq!(scan(cap, upscaler), None);
+            let over = scan(cap + 1, upscaler).unwrap();
+            assert!(!over);
+            assert!(!crate::texheap::compaction_wanted(40 * B, 37 * B, B, over));
+            assert!(crate::texheap::compaction_wanted(40 * B, 30 * B, B, over));
+        }
+        assert_eq!(scan(compaction_threshold_for(f, true) + 1, false), None);
+        assert_eq!(scan(f.target(), false), Some(false));
+        let over = scan(f.target() + 1, false).unwrap();
+        assert!(over);
+        assert!(crate::texheap::compaction_wanted(40 * B, 37 * B, B, over));
     }
 
     #[test]

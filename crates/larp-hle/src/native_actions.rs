@@ -2,7 +2,7 @@
 //!
 //! Keeps our proven pad-emulation layer (`gameinput::mnk`), 1:1 `look_pull` mouse
 //! aiming (`mouselook`), Darner map/menu mouse, `VehicleAutoCenter`, and full
-//! Xbox/PS5 controller coexistence completely intact, while hooking GTA VI's
+//! Xbox/PS5 controller coexistence completely intact, while hooking the title's
 //! per-frame input update (`0x142232ff0`) for two targeted purposes:
 //!
 //! 1. **Instant (0 ms) read-only active-context minigame detection:** inspects
@@ -795,7 +795,7 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
     });
 }
 
-/// Subscribes GTA VI's control system to KBM device index `0` once a pad (`1..0x20`)
+/// Subscribes the title's control system to KBM device index `0` once a pad (`1..0x20`)
 /// is present in one of the 8 subscription slots.
 unsafe fn subscribe_keyboard(base: usize) {
     let slots: [u8; 8] = std::array::from_fn(|n| unsafe {
@@ -967,8 +967,12 @@ impl LayoutMasks {
         let mut layout = PadLayout::default();
         for (from, (&common, &specific)) in self.common.iter().zip(&self.specific).enumerate() {
             let mask = if specific != 0 { specific } else { common };
-            if let Some(to) = choose_pad_source(mask, from as u8) {
+            if standard && from == 5 && (mask == 0 || mask & (1 << 7) != 0) {
+                layout.set(5, 7);
+            } else if let Some(to) = choose_pad_source(mask, from as u8) {
                 layout.set(from as u8, to);
+            } else if foot && mask != 0 {
+                return PadLayout::default();
             }
         }
         // In Standard, sprint moves A to L3, crouch L3 to B and jump X to A.
@@ -1731,6 +1735,7 @@ fn our_window_in_front() -> bool {
 fn vk_down(vk: u8) -> bool {
     match vk {
         0 => false,
+        0x79 | 0x1b if mnk::closing_key(vk, mnk::CLOSING_INPUTS.load(Ordering::Acquire)) => false,
         _ if mnk::is_mouse_button(vk) => mnk::mouse_button_held(vk, 0),
         // Generic Shift / Ctrl / Alt match either left or right side.
         0x10 => unsafe { GetAsyncKeyState(0xA0) < 0 || GetAsyncKeyState(0xA1) < 0 },
@@ -1955,7 +1960,7 @@ mod tests {
     }
 
     #[test]
-    fn joaat_matches_known_gtavi_controls() {
+    fn joaat_matches_known_title_controls() {
         assert_eq!(joaat("INPUT_NEXT_WEAPON"), HASH_NEXT_WEAPON);
         assert_eq!(joaat("INPUT_PREV_WEAPON"), HASH_PREV_WEAPON);
         assert_eq!(joaat("INPUT_JUMP"), HASH_JUMP);

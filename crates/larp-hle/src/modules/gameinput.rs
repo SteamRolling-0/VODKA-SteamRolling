@@ -565,6 +565,28 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>, back: crate::settings::Bac
     }
 }
 
+#[test]
+fn closing_menu_filters_only_continuous_closing_inputs() {
+    use crate::settings::{BACK, PAD_BACK, SCRIPT_BACK, TOGGLE};
+    let filter = |back, closing| {
+        let mut keys = [0x79, 0x1b, b'W', 0x76].map(|virtual_key| KeyState {
+            virtual_key, ..Default::default()
+        }).to_vec();
+        let mut pad = PadState { buttons: A | B, left_y: 0.8, ..Default::default() };
+        filter_menu_input(&mut pad, &mut keys, back, closing);
+        assert_eq!(pad.left_y, 0.8);
+        (pad.buttons, keys.into_iter().map(|key| key.virtual_key).collect::<Vec<_>>())
+    };
+    assert_eq!(filter(PAD_BACK, TOGGLE), (A | B, vec![0x1b, b'W']));
+    assert_eq!(filter(PAD_BACK, BACK), (A | B, vec![0x79, b'W']));
+    assert_eq!(filter(PAD_BACK, BACK | PAD_BACK), (A, vec![0x79, b'W']));
+    for other in [PAD_BACK << 1, PAD_BACK << 4, SCRIPT_BACK] {
+        assert_eq!(filter(PAD_BACK | other, PAD_BACK).0, A | B);
+        assert_eq!(filter(PAD_BACK | other, PAD_BACK | other).0, A);
+    }
+    assert_eq!(filter(PAD_BACK, 0), (A | B, vec![0x79, 0x1b, b'W']));
+}
+
 /// A virtual Xbox pad may translate A to B or to a trigger (#309). Keep
 /// recent host edges even before the first HID report. A steady pedal or
 /// stick is not evidence of a remap.

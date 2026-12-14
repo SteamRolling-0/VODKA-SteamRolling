@@ -178,6 +178,9 @@ struct Summary {
     title_writes: Vec<(usize, usize)>,
 }
 
+/// Resource keys only, collected across all title lists in the call.
+type TextureWrites = smallvec::SmallVec<[usize; 32]>;
+
 /// The summary of `hosts` (one title list's host lists). With `line` (the
 /// flights' writes in the air, joined, and by copy), what planning may take
 /// to the card is counted among the writes: copies that meet the flights'
@@ -354,7 +357,6 @@ fn plan(lists: &[This]) -> Plan {
 }
 
 fn plan_with(lists: &[This], threshold: u64) -> Plan {
-    let n = lists.len();
     let mut seen = super::FastSet::<This>::default();
     if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
         add(CUT_TWICE, 1);

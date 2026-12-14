@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Memory::WIN32_MEMORY_REGION_INFORMATION;
 
-/// Looks for views, then the thread ends.
+/// Scheduled looks, independent of uncached pipeline notifications.
 const LOOKS: u32 = 5;
 const PIECE: usize = 64 << 20;
 const PAGE: usize = 4096;
@@ -213,6 +213,15 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         adaptive &= schedule.keep_waiting(look, early);
         PRESSURE_CHECK.store(adaptive, Ordering::Relaxed);
         let mb = |b: u64| b >> 20;
+        let Some(look) = look else {
+            if !fresh.is_empty() {
+                tracing::info!(
+                    mapped_mb = mb(mapped), new_views = fresh.len(), skipped, elapsed_ms = t0.elapsed().as_millis(),
+                    "driver shader cache: checked new views after uncached pipeline creation"
+                );
+            }
+            return;
+        };
         tracing::info!(
             "driver shader cache (LARP_DRIVER_CACHE_TRIM), look {look} of {LOOKS}: {} views of {} MB mapped; new views {} \
              {}; pieces skipped as the range was no longer that view {} (must be 0); {} ms",
@@ -235,6 +244,44 @@ fn run(schedule: Schedule, mut adaptive: bool) {
             skipped,
             t0.elapsed().as_millis(),
         );
+    };
+    let proactive = adaptive;
+    let mut bursts = BurstTimer::default();
+    for look in 1..=LOOKS {
+        let mut sleep = |dt| {
+            if proactive {
+                bursts.wait(Some(Instant::now() + dt), || inspect(None, false));
+            } else {
+                std::thread::sleep(dt);
+            }
+        };
+        let early = if adaptive {
+            wait_for_pressure(every, step, &mut sleep, || {
+                if !crate::pipeline::recovering_preloads() {
+                    return false;
+                }
+                if trial {
+                    physical_pressure(
+                        crate::pipeline::avail_memory_headroom(),
+                        crate::pipeline::drawn_preload_floor(),
+                    )
+                } else {
+                    crate::pipeline::compile_budget(usize::MAX).1 == Some(crate::pipeline::MemoryLimit::Ram)
+                }
+            })
+        } else {
+            sleep(every);
+            false
+        };
+        if early {
+            tracing::info!(look, "driver shader cache: advancing check under sustained startup RAM pressure");
+        }
+        inspect(Some(look), early);
+        adaptive &= schedule.keep_waiting(look, early);
+        PRESSURE_CHECK.store(adaptive, Ordering::Relaxed);
+    }
+    if proactive {
+        bursts.wait(None, || inspect(None, false));
     }
 }
 

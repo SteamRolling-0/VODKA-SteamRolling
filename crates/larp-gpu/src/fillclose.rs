@@ -47,12 +47,73 @@ fn add(i: usize, n: u64) {
     COUNTS[i].fetch_add(n, Relaxed);
 }
 
+type Fill = (usize, usize, usize);
+
+// Adapted from SnakeD's larpcity/larp #5409 (07309a08, GPL-3.0-or-later).
+// Only consecutive fills whose sources touch or overlap can share a check.
+// The union stays a single interval, so no unrelated mapping is held across
+// a gap. Keep recording order, including when scratch destinations overlap.
+#[cfg(any(not(feature = "diagnostics"), test))]
+fn copy_fills<G>(
+    mut fills: &[Fill],
+    mut readable: impl FnMut(usize, usize) -> Option<G>,
+    mut direct: impl FnMut(Fill) -> bool,
+    mut mapped: impl FnMut(Fill),
+) {
+    while let Some(&(_, mut start, len)) = fills.first() {
+        let mut n = 1;
+        let mut copied = 0;
+        if len != 0 && let Some(mut end) = start.checked_add(len) {
+            for &(_, src, bytes) in &fills[1..] {
+                let Some(stop) = src.checked_add(bytes) else { break };
+                if bytes == 0 || src > end || stop < start {
+                    break;
+                }
+                start = start.min(src);
+                end = end.max(stop);
+                n += 1;
+            }
+            if n > 1 && let Some(_held) = readable(start, end - start) {
+                while copied < n && direct(fills[copied]) {
+                    copied += 1;
+                }
+            }
+        }
+        // The mapping guard is non-reentrant. Release it before retrying a
+        // partial copy and the rest of its run through the usual path.
+        for &fill in &fills[copied..n] {
+            mapped(fill);
+        }
+        fills = &fills[n..];
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+enum Readable {
+    Committed,
+    Views { _held: crate::watch::Reading },
+}
+
+/// The two whole-range proofs used by safecopy::read. If neither succeeds,
+/// leave the individual read-only checks and kernel fallback to copy_mapped.
+#[cfg(not(feature = "diagnostics"))]
+fn readable(start: usize, len: usize) -> Option<Readable> {
+    if crate::regions::touches_taken(start, len) {
+        return None;
+    }
+    if crate::regions::in_committed_heap(start, len) {
+        return Some(Readable::Committed);
+    }
+    let held = crate::watch::title_memory_reading_now(start, len)?;
+    crate::titleviews::shown(start, len).then_some(Readable::Views { _held: held })
+}
+
 /// A list's fills held for its close: (destination in its scratch memory,
 /// source in title memory, bytes); with the check, the bytes each copied
 /// and where they are kept.
 #[derive(Default)]
 pub(crate) struct AtClose {
-    fills: Vec<(usize, usize, usize)>,
+    fills: Vec<Fill>,
     #[cfg(feature = "diagnostics")]
     kept: Vec<u8>,
     /// (source, bytes, offset in `kept`).
