@@ -471,24 +471,33 @@ fn stripped(container: &[u8], id: &'static str, strips: Strips, out: &Result<Hos
 /// diagnostics mark and the rules.
 const KEYED: usize = 32 + 1 + 1 + 32;
 
+/// Build the one canonical key used for both translation and safe DXIL shedding.
+fn cache_key(
+    id: &'static str,
+    build: &[u8; 32],
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    container: &[u8],
+) -> CacheKey {
+    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
+    debug_assert_eq!(input.len(), KEYED + container.len());
+    CacheKey::for_version(id, 5, &input)
+}
+
 /// Read an already-persisted translation without triggering a new compile.
 /// DXIL may be shed only when this exact cache entry can restore the same bytes.
 pub(crate) fn cached_dxil(container: &[u8], quad: bool) -> Option<Vec<u8>> {
     let id = if quad { "shader-quad-mask.dxil" } else { "shader.dxil" };
+    let build = build();
+    let wave32 = larp_shader::emit::host_uses_wave32();
+    let diagnostics = larp_shader::emit::differs_by_diagnostics(container);
     let strips = postfx_strips(container);
     let rules = postfx_key(larp_shader::emit::rules_for(container), strips);
-    let input = [
-        &build()[..],
-        &[u8::from(larp_shader::emit::host_uses_wave32())],
-        &[u8::from(larp_shader::emit::differs_by_diagnostics(container))],
-        &rules[..],
-        container,
-    ].concat();
-    let key = CacheKey::for_version(id, 5, &input);
+    let key = cache_key(id, &build, wave32, diagnostics, &rules, container);
     let path = CACHE.disk.get()?.path_for(&key);
     read_shader(&path).map(|shader| shader.dxil)
 }
-
 
 fn read_shader(path: &Path) -> Option<HostShader> {
     let _zone = larp_tracy::zone!("shader cache: read");
@@ -513,11 +522,9 @@ fn cached(
     let Some(cache) = CACHE.disk.get() else {
         return translate(container);
     };
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
     // Keep the version aligned with Translate::version(): v5 includes the
     // fork's table-UAV descriptor write metadata in the VSH4 encoding.
-    let key = CacheKey::for_version(id, 5, &input);
+    let key = cache_key(id, build, wave32, diagnostics, rules, container);
     let path = cache.path_for(&key);
     if let Some(shader) = read_shader(&path) {
         CACHE.hits.fetch_add(1, Ordering::Relaxed);
