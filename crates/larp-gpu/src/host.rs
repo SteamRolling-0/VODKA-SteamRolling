@@ -13916,16 +13916,15 @@ impl HostList {
             0
         };
         let zero = if copy_len < need {
-            self.card_zero.get_or_init(|| {
+            Some(self.card_zero.get_or_init(|| {
                 let (buffer, data) = host.shared_buffer(Pool::Bind, MAX_VIEW)?;
                 // SAFETY: shared_buffer maps MAX_VIEW writable bytes for this buffer.
                 unsafe { std::ptr::write_bytes(data, 0, MAX_VIEW as usize) };
                 name(&buffer, || "zero padding source for card SRVs".into());
                 Some(buffer)
-            }).as_ref()?.clone()
+            }).as_ref()?.clone())
         } else {
-            // No padding copy is needed.
-            ID3D12Resource::default()
+            None
         };
         let room = need.next_multiple_of(256);
         self.mark_dirty(DIRTY_CARD_CONSTANTS | DIRTY_CARD_READS);
@@ -13969,14 +13968,15 @@ impl HostList {
                 ));
             }
             if copy_len < need {
+                let zero = zero.as_ref()?;
                 self.list.ResourceBarrier(&[transition(
-                    &zero,
+                    zero,
                     D3D12_RESOURCE_STATE_COMMON,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                self.list.CopyBufferRegion(buffer, at + copy_len, &zero, 0, need - copy_len);
+                self.list.CopyBufferRegion(buffer, at + copy_len, zero, 0, need - copy_len);
                 self.list.ResourceBarrier(&[transition(
-                    &zero,
+                    zero,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                     D3D12_RESOURCE_STATE_COMMON,
                 )]);
