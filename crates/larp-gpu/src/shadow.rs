@@ -7752,7 +7752,7 @@ mod card_compare_threshold_tests {
 
 #[cfg(test)]
 mod take_exact_range_scratch_tests {
-    use super::clip_join_ranges;
+    use super::{clip_join_ranges, InlineRanges};
 
     #[test]
     fn clipping_coalesces_unsorted_overlapping_touching_and_empty_ranges() {
