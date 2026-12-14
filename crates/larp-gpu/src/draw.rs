@@ -2782,7 +2782,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Looku
         }
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
     }
-    let (gpu, to) = list.scratch(len)?;
+    let Some((gpu, to)) = list.scratch(len) else { return Ok(None) };
     list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
     Ok(Some(gpu))
 }
@@ -2797,15 +2797,15 @@ fn view_bias(
     roots: &[Root],
     blocks: &[UploadBlock],
     slot: u8,
-    bias_of: impl FnOnce(u64) -> Option<u32>,
-) -> u32 {
+    bias_of: impl FnOnce(u64) -> Lookup<u32>,
+) -> Result<u32, UploadUnavailable> {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
-        return 0;
+        return Ok(0);
     };
     if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
-        return (address & 15) as u32;
+        return Ok((address & 15) as u32);
     }
-    bias_of(address).unwrap_or(0)
+    Ok(bias_of(address)?.unwrap_or(0))
 }
 
 /// Brings a root shader resource view at `address` in `shadow` up to date
@@ -4134,7 +4134,10 @@ impl State {
                 if v.address == 0 || v.size == 0 {
                     continue;
                 }
-                let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Vertex) else {
+                let Ok(shadow) = self.memo.find_ref(v.address, u64::from(v.size), Asker::Vertex) else {
+                    return false;
+                };
+                let Some(shadow) = shadow.cloned() else {
                     whole = false;
                     continue;
                 };
@@ -4755,7 +4758,7 @@ impl State {
     /// streams of a cutscene frame reach further, and what lay past the
     /// first megabyte was never brought up to date - meshes without bodies,
     /// exploded triangles.)
-    fn root_srv(&mut self, list: &HostList, address: u64, size: u64, biased: bool) -> Option<u64> {
+    fn root_srv(&mut self, list: &HostList, address: u64, size: u64, biased: bool) -> Lookup<u64> {
         #[cfg(feature = "diagnostics")]
         let null = |why: u8| {
             crate::nullviews::path(crate::nullviews::PATH_ROOT);
@@ -4764,25 +4767,25 @@ impl State {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::buffer_null;
         if crate::shadow::in_null_page(address) {
-            return None;
+            return Ok(None);
         }
         let (gpu, offset) = if self.in_upload_block(address) {
             let Some((offset, gpu)) = self.upload_view(list, address) else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
-                return None;
+                return Ok(None);
             };
             (gpu, offset)
         } else {
-            let Some(s) = self.memo.find_ref(address, 1, Asker::RootSrv) else {
+            let Some(s) = self.memo.find_ref(address, 1, Asker::RootSrv)? else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
-                return None;
+                return Ok(None);
             };
             refresh_root_srv(list, s, address, size, s.left(address));
             (s.gpu(address), s.offset(address))
         };
-        match (biased, offset & 15) {
+        Ok(match (biased, offset & 15) {
             (true, bias) => Some(gpu - bias),
             (false, 0) => Some(gpu),
             (false, _) => {
@@ -4791,7 +4794,7 @@ impl State {
                 null(buffer_null::ROOT_OFF_16);
                 None
             }
-        }
+        })
     }
 
     /// For a shader that reads buffers through descriptors from tables or
