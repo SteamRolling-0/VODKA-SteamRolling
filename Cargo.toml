@@ -26,6 +26,8 @@ larp-deflate = { path = "crates/larp-deflate" }
 larp-opus = { path = "crates/larp-opus" }
 
 # External crates
+# BCPack decoder (MIT OR Apache-2.0), pinned so cache identity tracks decoder changes.
+fast-bcpack = "=0.2.0"
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }
