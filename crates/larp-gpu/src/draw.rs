@@ -5030,7 +5030,7 @@ impl State {
                     }
                     // The copy the slot shows (`buffer_copy`), not the one
                     // the view's range alone would find.
-                    crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
+                    crate::descriptor::host::buffer_copy_watched(view).ok().flatten().map(|(found, watch)| {
                         let copy = found.map(|((shadow, address, len), _)| {
                             #[cfg(feature = "diagnostics")]
                             if host.shows(index, &shadow.buffer) == Some(false) {
@@ -7724,8 +7724,10 @@ impl State {
                     Some(index) => index,
                     None => {
                         let index = self.single(heap_key, host)?;
-                        if let Some(resource) = host.make_held(index, &view) {
-                            self.held.push(HeldResource(resource));
+                        match host.make_held(index, &view) {
+                            Ok(Some(resource)) => self.held.push(HeldResource(resource)),
+                            Ok(None) => {}
+                            Err(_) => return None,
                         }
                         index
                     }
@@ -7773,8 +7775,10 @@ impl State {
             return Some(host.title_null());
         };
         let index = self.single(heap_key, host)?;
-        if let Some(resource) = host.make_held(index, &view) {
-            self.held.push(HeldResource(resource));
+        match host.make_held(index, &view) {
+            Ok(Some(resource)) => self.held.push(HeldResource(resource)),
+            Ok(None) => {}
+            Err(_) => return None,
         }
         readable(list, kind, &view, None, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
@@ -7797,8 +7801,10 @@ impl State {
         kind: ResourceType,
     ) -> Option<u32> {
         let index = self.single(heap_key, host)?;
-        if let Some(resource) = host.make_held(index, twin) {
-            self.held.push(HeldResource(resource));
+        match host.make_held(index, twin) {
+            Ok(Some(resource)) => self.held.push(HeldResource(resource)),
+            Ok(None) => {}
+            Err(_) => return None,
         }
         readable(list, kind, view, None, None);
         crate::halves::add(crate::halves::N::Twins, 1);
