@@ -501,32 +501,49 @@ mod scalar_buffer_load_tests {
     /// on unrelated descriptor-lowering details.
     fn dxil_named_call_count(dxil: &[u8], name: &str) -> usize {
         let mut function_id = None;
-        let mut symbols = Vec::new();
         dxil_records(dxil, |block, code, ops| {
             if block == 14 && code == 1 && ops.len() > 1 {
                 let symbol: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
-                symbols.push((ops[0], symbol.clone()));
                 if symbol == name {
                     function_id = Some(ops[0]);
                 }
             }
         });
         let function_id = function_id.unwrap_or_else(|| panic!("DXIL function {name:?} not found"));
-        let mut calls = 0;
-        let mut call_records = Vec::new();
+
+        // CALL records encode the callee as a value ID relative to the
+        // current function's instruction ID, not as the absolute VST ID.
+        // LLVM numbers every instruction in order, including void calls;
+        // block declarations, debug-location records and operand bundles
+        // are auxiliary records and do not consume an instruction ID.
+        let mut instruction_id = 0u64;
+        let mut calls = 0usize;
         dxil_records(dxil, |block, code, ops| {
-            if block == 12 && code == 34 {
-                call_records.push(ops.to_vec());
-                if ops.get(3) == Some(&function_id) {
-                    calls += 1;
+            if block != 12 {
+                return;
+            }
+            match code {
+                1 | 32 | 33 | 55 => {}
+                34 => {
+                    if ops
+                        .get(3)
+                        .and_then(|relative| instruction_id.checked_sub(*relative))
+                        == Some(function_id)
+                    {
+                        calls += 1;
+                    }
+                    instruction_id = instruction_id
+                        .checked_add(1)
+                        .expect("DXIL function instruction ID overflow");
+                }
+                _ => {
+                    // Other records in the function block are instructions.
+                    instruction_id = instruction_id
+                        .checked_add(1)
+                        .expect("DXIL function instruction ID overflow");
                 }
             }
         });
-        assert!(
-            calls != 0,
-            "no decoded call to {name:?} (symbol value {function_id}); symbols: {symbols:?};              call operands [2..5]: {:?}",
-            call_records.iter().map(|r| r.get(2..6).unwrap_or(&[])).collect::<Vec<_>>()
-        );
         calls
     }
 
