@@ -8831,6 +8831,8 @@ impl Host {
                                     };
                                     prepared_group.push(prepared);
                                 }
+                                #[cfg(feature = "diagnostics")]
+                                crate::mips::gpu_detile_group(prepared_group.len() as u64);
                                 // SAFETY: every prepared item and its scratch reservation
                                 // remains held through this command-list submission.
                                 crate::detile_gpu::record_group(&list, &prepared_group);
