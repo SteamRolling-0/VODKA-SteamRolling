@@ -9027,7 +9027,12 @@ impl Host {
             seen_idx.insert(key, i);
             Some(i)
         }
-        fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
+        fn move_to(
+            seen: &mut [Seen],
+            i: usize,
+            state: D3D12_RESOURCE_STATES,
+            barriers: &mut smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 8]>,
+        ) {
             if seen[i].state != state {
                 barriers.push(transition(&seen[i].texture, seen[i].state, state));
                 seen[i].state = state;
@@ -9051,7 +9056,8 @@ impl Host {
             GpuUpload { op_idx: usize, into: usize },
             Copy { op_idx: usize, from: usize, into: usize },
         }
-        let mut resolved: Vec<ResolvedOp> = Vec::with_capacity(ops.len());
+        let mut resolved =
+            smallvec::SmallVec::<[ResolvedOp; 8]>::with_capacity(ops.len());
         for (op_idx, op) in ops.iter().enumerate() {
             match op {
                 Op::Upload { into, buffer, .. } => {
@@ -9088,15 +9094,20 @@ impl Host {
             (|| -> windows::core::Result<()> {
                 // Reserve once for the maximum number of unique resources
                 // and operations in this batch; wave flushes then reuse capacity.
-                let mut barriers = Vec::with_capacity(seen.len());
-                let mut wave_state: Vec<Option<D3D12_RESOURCE_STATES>> = vec![None; seen.len()];
-                let mut wave_touched: Vec<usize> = Vec::with_capacity(seen.len());
-                let mut wave_ops: Vec<ResolvedOp> = Vec::with_capacity(resolved.len());
+                let mut barriers =
+                    smallvec::SmallVec::<[D3D12_RESOURCE_BARRIER; 8]>::with_capacity(seen.len());
+                let mut wave_state =
+                    smallvec::SmallVec::<[Option<D3D12_RESOURCE_STATES>; 8]>::with_capacity(seen.len());
+                wave_state.resize(seen.len(), None);
+                let mut wave_touched =
+                    smallvec::SmallVec::<[usize; 8]>::with_capacity(seen.len());
+                let mut wave_ops =
+                    smallvec::SmallVec::<[ResolvedOp; 8]>::with_capacity(resolved.len());
                 let flush_wave = |seen: &mut [Seen],
                                   wave_state: &mut [Option<D3D12_RESOURCE_STATES>],
-                                  wave_touched: &mut Vec<usize>,
-                                  wave_ops: &mut Vec<ResolvedOp>,
-                                  barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
+                                  wave_touched: &mut smallvec::SmallVec<[usize; 8]>,
+                                  wave_ops: &mut smallvec::SmallVec<[ResolvedOp; 8]>,
+                                  barriers: &mut smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 8]>| {
                     if wave_ops.is_empty() {
                         return;
                     }
@@ -9282,7 +9293,8 @@ impl Host {
             hosted.set_sent(number);
         }
         crate::texevents::handles_sent(&shows);
-        let handles: Vec<u64> = shows.iter().map(|(handle, _)| *handle).collect();
+        let mut handles = smallvec::SmallVec::<[u64; 8]>::new();
+        handles.extend(shows.iter().map(|(handle, _)| *handle));
         // Publish the card reads only after ExecuteCommandLists, including
         // when this prelude is coalesced with a later graphics submission.
         if let Some(batch) = coalesce.as_deref_mut() {
