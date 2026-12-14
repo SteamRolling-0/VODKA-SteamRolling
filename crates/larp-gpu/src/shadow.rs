@@ -4178,19 +4178,18 @@ impl Shadow {
         }
         TAKE_EXACT_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
+            let TakeExactScratch { clipped, busy, free } = &mut *scratch;
             let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-            clip_join_ranges(ranges, start, end, &mut scratch.clipped);
-            let (Some(&(from, _)), Some(&(_, to))) =
-                (scratch.clipped.first(), scratch.clipped.last())
-            else {
+            clip_join_ranges(ranges, start, end, clipped);
+            let (Some(&(from, _)), Some(&(_, to))) = (clipped.first(), clipped.last()) else {
                 return (0, 0, 0);
             };
 
-            let count = scratch.clipped.len();
-            let asked: usize = scratch.clipped.iter().map(|r| r.1 - r.0).sum();
+            let count = clipped.len();
+            let asked: usize = clipped.iter().map(|r| r.1 - r.0).sum();
 
-            scratch.busy.clear();
-            scratch.busy.extend(
+            busy.clear();
+            busy.extend(
                 self.pending
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -4198,21 +4197,17 @@ impl Shadow {
                     .filter(|&&(a, e)| a < to && e > from)
                     .map(|&(a, e)| (a.max(from), e.min(to))),
             );
-            scratch.busy.sort_unstable();
+            busy.sort_unstable();
 
-            scratch.free.clear();
-            if scratch.busy.is_empty() {
-                scratch.free.extend_from_slice(&scratch.clipped);
+            free.clear();
+            if busy.is_empty() {
+                free.extend_from_slice(clipped);
             } else {
-                outside_sorted_into(
-                    &scratch.clipped,
-                    &scratch.busy,
-                    &mut scratch.free,
-                );
+                outside_sorted_into(clipped, busy, free);
             }
 
             let mut copied = 0;
-            for &(lo, hi) in &scratch.free {
+            for &(lo, hi) in free.iter() {
                 // Final ranges there (`crate::finals`): taken once per
                 // generation, then left alone.
                 let once = |a: usize, b: usize| {
@@ -4238,19 +4233,19 @@ impl Shadow {
                 }
             }
 
-            let free_bytes: usize = scratch.free.iter().map(|r| r.1 - r.0).sum();
+            let free_bytes: usize = free.iter().map(|r| r.1 - r.0).sum();
             let result = (count, copied, asked - free_bytes);
 
             // Do not let an unusually large view permanently pin scratch
             // storage on a long-lived worker thread.
-            if scratch.clipped.capacity() > 8192 {
-                scratch.clipped = Vec::new();
+            if clipped.capacity() > 8192 {
+                *clipped = Vec::new();
             }
-            if scratch.busy.capacity() > 8192 {
-                scratch.busy = Vec::new();
+            if busy.capacity() > 8192 {
+                *busy = Vec::new();
             }
-            if scratch.free.capacity() > 8192 {
-                scratch.free = Vec::new();
+            if free.capacity() > 8192 {
+                *free = Vec::new();
             }
             result
         })
