@@ -289,6 +289,11 @@ pub(crate) fn mode() -> Mode {
     MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
 }
 
+/// Whether the manifest has changes waiting to be persisted.
+pub(crate) fn waiting() -> bool {
+    MANIFEST.get().is_some_and(|loaded| state(loaded).dirty)
+}
+
 /// The blob's name the manifest has for the title pipeline with `key`.
 pub(crate) fn expected(key: &str) -> Option<String> {
     let loaded = MANIFEST.get()?;

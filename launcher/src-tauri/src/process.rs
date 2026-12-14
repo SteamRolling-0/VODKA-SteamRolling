@@ -446,12 +446,12 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         let candidate = paths.game_dir.join("bindings.ini");
         if candidate.is_file() {
             Some(candidate)
-        } else if crate::bindings::save(&candidate, crate::bindings::Bindings::default()).is_ok() {
+        } else if crate::bindings::create_defaults(&candidate).is_ok() {
             Some(candidate)
         } else {
             let fallback = paths.data_dir.join("bindings.ini");
             if fallback.is_file()
-                || crate::bindings::save(&fallback, crate::bindings::Bindings::default()).is_ok()
+                || crate::bindings::create_defaults(&fallback).is_ok()
             {
                 Some(fallback)
             } else {

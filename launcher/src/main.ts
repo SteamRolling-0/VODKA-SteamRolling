@@ -3243,9 +3243,7 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
   if (isBusyProcess() || runtimeBusy || modsBusy || updateInstalling) return
   if (!pathsReady(kind, pathStates)) return
   starting = true
-  resetLiveMetrics(kind)
   updateChrome()
-  setNotice()
 
   try {
     // Blur starts path validation before Play or Prepare gets the click.
@@ -3261,6 +3259,10 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
     await flushPendingWrites()
     if (needsCache && edit !== cacheEdit) return
     if (revision !== updateRevision || updateInstalling || !pathsReady(kind, pathStates)) return
+    // Keep the previous result and any cache-path error visible until every
+    // pending edit has validated and saved and a launch can actually proceed.
+    resetLiveMetrics(kind)
+    setNotice()
     await invoke<void>('start_process', { config, kind, changes: {} })
   } catch (error) {
     telemetry.startedAt = null

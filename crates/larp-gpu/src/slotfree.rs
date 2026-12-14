@@ -54,8 +54,8 @@
 //! compare-and-exchange loop on the pool's globals and may run on any
 //! thread.
 
-use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::collections::{HashSet, VecDeque};
+use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 /// Frames the submit thread must have begun since a free before its stamp
@@ -155,16 +155,52 @@ const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static MOST: AtomicU64 = AtomicU64::new(0);
 static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
-/// Diagnostics: the slots in [`QUEUE`], by their record's address, for
-/// [`nulled`].
-#[cfg(feature = "diagnostics")]
-static WAITING: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+/// Slots held back from the pool, indexed independently of the queue so a
+/// descriptor lookup never has to scan the deferred FIFO.
+#[derive(Default)]
+struct Holds {
+    slots: Mutex<HashSet<u64>>,
+    any: AtomicBool,
+}
 
-/// Diagnostics: whether the slot at `slot` (its record's address) waits
-/// here for its push.
-#[cfg(feature = "diagnostics")]
+impl Holds {
+    fn register(&self, slot: u64) {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.insert(slot) && slots.len() == 1 {
+            self.any.store(true, Release);
+        }
+    }
+
+    fn contains(&self, slot: u64) -> bool {
+        self.any.load(Acquire)
+            && self.slots.lock().unwrap_or_else(|e| e.into_inner()).contains(&slot)
+    }
+
+    fn release(&self, ready: &[u64]) {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in ready {
+            slots.remove(slot);
+        }
+        if slots.is_empty() {
+            self.any.store(false, Release);
+        }
+    }
+}
+
+static WAITING: LazyLock<Holds> = LazyLock::new(Holds::default);
+
+fn track_holds() -> bool {
+    cfg!(feature = "diagnostics") || larp_shader::emit::host_is_amd()
+}
+
+/// Whether a title slot is currently waiting for its safe return to the pool.
 pub(crate) fn waits(slot: u64) -> bool {
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
+    WAITING.contains(slot)
+}
+
+/// Whether the title's free-slot detour is installed.
+pub(crate) fn active() -> bool {
+    PUSH.load(Relaxed) != 0
 }
 
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
@@ -177,6 +213,10 @@ pub fn placed(push: usize) {
 /// slot goes back to the title's pool when no list in flight can name it
 /// (module comment). The slots that can go back now do.
 pub fn defer(slot: u64) {
+    // Register before clearing the record and before the slot enters QUEUE.
+    if track_holds() {
+        WAITING.register(slot);
+    }
     // A write of the record, counted as the layer's writes are
     // (`crate::descriptor::writing`).
     {
@@ -187,8 +227,6 @@ pub fn defer(slot: u64) {
         unsafe { (slot as *mut u32).write_unaligned(0) };
     }
     FRAME[DEFERRED].fetch_add(1, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let push = PUSH.load(Relaxed);
     let (ready, early, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -252,11 +290,8 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
         return;
     }
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        for &slot in &ready {
-            w.remove(&slot);
-        }
+    if track_holds() {
+        WAITING.release(&ready);
     }
     // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
     // freed and nothing has taken since; a compare-and-exchange loop on the
@@ -280,9 +315,7 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
 #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
 pub(crate) fn nulled(handle: u64, buffer: bool, what: impl FnOnce() -> String, how: impl FnOnce() -> String) -> Option<String> {
     #[cfg(feature = "diagnostics")]
-    if PUSH.load(Relaxed) != 0
-        && WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&handle))
-    {
+    if PUSH.load(Relaxed) != 0 && WAITING.contains(handle) {
         FRAME[NULLED_WAITING + usize::from(buffer)].fetch_add(1, Relaxed);
         if !buffer {
             let what = what();

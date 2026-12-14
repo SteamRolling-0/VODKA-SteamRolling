@@ -36,10 +36,34 @@ pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
     input_with_keys,
 };
+pub(crate) use menu::{BACK_PADS, BackPads, PAD_BACK, SCRIPT_BACK, input_with_pad_ids};
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
 type Pick = Option<usize>;
+
+/// Builds the menu's option rows from a settings file without changing live
+/// settings. Used when the menu redraws a test state without calling load().
+fn options(_path: &Path, file: &file::File) -> Vec<Opt> {
+    let mut opts: Vec<Opt> = SETTINGS
+        .iter()
+        .map(|def| Opt {
+            def,
+            wanted: None,
+            running: None,
+            queued: None,
+            title: None,
+            env: env(def),
+        })
+        .collect();
+    for entry in file.entries() {
+        if let Some(option) = opts.iter_mut().find(|option| option.def.key == entry.key) {
+            option.wanted = parse(option.def, entry.value).unwrap_or(None);
+            option.running = option.wanted;
+        }
+    }
+    opts
+}
 
 struct Opt {
     def: &'static Setting,
@@ -399,6 +423,22 @@ fn save_choice(
     save(path, previous.as_deref(), &pending.text())?;
     *file = pending;
     Ok(())
+}
+
+/// Offline translation needs the same screen effects as gameplay before
+/// the first cache lookup. Do not create settings, initialize the F10 menu,
+/// or apply unrelated options when preparing shaders.
+pub fn prepare_screen_effects(path: &Path) {
+    let text = read_settings(path).unwrap_or_else(|e| {
+        tracing::warn!(error = ?e.kind(), "settings: could not read the screen effects for shader preparation, using defaults");
+        None
+    });
+    let file = file::File::parse(text.as_deref().unwrap_or_default());
+    for o in options(path, &file) {
+        if matches!(o.def.target, Target::ScreenEffect(_)) {
+            ours(o.def.target, o.written());
+        }
+    }
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
