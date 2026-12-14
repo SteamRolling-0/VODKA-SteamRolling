@@ -512,10 +512,6 @@ mod scalar_buffer_load_tests {
             .find_map(|(&id, symbol)| (symbol == name).then_some(id))
             .unwrap_or_else(|| panic!("DXIL function {name:?} not found"));
 
-        // Values in function blocks use relative IDs: the encoded callee is
-        // NextValueNo - callee_value_id. Seed NextValueNo at the first call.
-        // The synthetic scalar-load fixture always starts by creating its
-        // descriptor handle, after the function-local constants have loaded.
         let first_callee = symbols
             .iter()
             .find_map(|(&id, symbol)| {
@@ -524,11 +520,11 @@ mod scalar_buffer_load_tests {
             .expect("descriptor-handle intrinsic");
         let mut next_value_id = None;
         let mut calls = 0usize;
+        let mut trace = Vec::new();
         dxil_records(dxil, |block, code, ops| {
             if block != 12 {
                 return;
             }
-
             if code == 34 {
                 let Some(encoded_callee) = ops.get(3).copied() else {
                     return;
@@ -538,39 +534,42 @@ mod scalar_buffer_load_tests {
                         .checked_add(encoded_callee)
                         .expect("initial DXIL value ID overflow")
                 });
-                if current.checked_sub(encoded_callee) == Some(target_id) {
+                let resolved = current.checked_sub(encoded_callee);
+                let resolved_name = resolved.and_then(|id| symbols.get(&id)).map(String::as_str).unwrap_or("?");
+                trace.push(format!(
+                    "CALL next={current} rel={encoded_callee} target={resolved:?}:{resolved_name}"
+                ));
+                if resolved == Some(target_id) {
                     calls += 1;
                 }
-
-                // Every intrinsic in this fixture returns a value except the
-                // raw store. A void call does not consume a function value ID.
-                let is_void = symbols
-                    .get(&current.saturating_sub(encoded_callee))
+                let is_void = resolved
+                    .and_then(|id| symbols.get(&id))
                     .is_some_and(|symbol| symbol.contains("rawBufferStore"));
                 if !is_void {
-                    *next_value_id.as_mut().unwrap() = current
-                        .checked_add(1)
+                    *next_value_id.as_mut().unwrap() = current.checked_add(1)
                         .expect("DXIL function value ID overflow");
                 }
                 return;
             }
 
-            // Count only value-producing instructions. Terminators, stores,
-            // barriers, debug records, declarations and operand bundles do
-            // not enter LLVM's function ValueList.
             let produces_value = matches!(
                 code,
                 2..=9 | 13 | 16 | 19 | 20 | 23 | 26..=30 | 37 | 38 | 40 | 41 | 43
                     | 46 | 47 | 50 | 51 | 57 | 58 | 59
             );
+            let before = next_value_id;
             if produces_value {
                 if let Some(current) = next_value_id.as_mut() {
-                    *current = current
-                        .checked_add(1)
-                        .expect("DXIL function value ID overflow");
+                    *current = current.checked_add(1).expect("DXIL function value ID overflow");
                 }
             }
+            trace.push(format!(
+                "INST code={code} produces={produces_value} next={before:?}->{next_value_id:?} ops={ops:?}"
+            ));
         });
+        if name == "dx.op.rawBufferLoad.i32" {
+            eprintln!("DXIL VALUE TRACE {name}: {}", trace.join(" | "));
+        }
         calls
     }
 
