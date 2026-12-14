@@ -396,9 +396,9 @@ mod scalar_buffer_load_tests {
     const fn s_buffer_load(op: u8, dst: u8, base: u8) -> [u32; 2] {
         [
             0x3D << 26 | (op as u32) << 18 | (dst as u32) << 6 | (base as u32 >> 1),
-            // NULL SOffset makes the fixture address known and non-wrapping,
-            // so this test exercises vectorization, not the scalar safety fallback.
-            125 << 25,
+            // S30 is initialized to zero in the fixture. Using a real constant
+            // SGPR exercises the known, non-wrapping address vectorization path.
+            30 << 25,
         ]
     }
 
@@ -410,7 +410,7 @@ mod scalar_buffer_load_tests {
     }
 
     fn scalar_load_program(op: u8, count: u8, kind: ResourceType, heap: bool) -> NativeProgram {
-        let mut words = vec![s_mov_b32(5, 0x80)];
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(30, 0)];
         if heap {
             words.push(s_mov_b32(7, 0x80));
         } else {
@@ -516,7 +516,11 @@ mod scalar_buffer_load_tests {
             .iter()
             .filter_map(|(&id, symbol)| matches(symbol).then_some(id))
             .collect();
-        assert!(!target_ids.is_empty(), "matching DXIL function not found");
+        assert!(
+            !target_ids.is_empty(),
+            "matching DXIL function not found; available symbols: {:?}",
+            symbols.values().collect::<Vec<_>>()
+        );
 
         // Values in function blocks use relative IDs: the encoded callee is
         // NextValueNo - callee_value_id. Seed NextValueNo at the first call.
