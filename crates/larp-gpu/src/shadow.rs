@@ -5118,11 +5118,11 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// consecutive indirect draws / vertex / index / CBV reads at different offsets
 /// inside the same buffer avoid repeating `BUFFERS.read()` + `BTreeMap` walks.
 #[track_caller]
-pub(crate) fn find_with_span(address: u64, len: u64) -> Option<(Arc<Shadow>, u64, u64, u64)> {
-    let end = address.checked_add(len.max(1))?;
+pub(crate) fn try_find_with_span(address: u64, len: u64) -> Result<Option<(Arc<Shadow>, u64, u64, u64)>, UploadUnavailable> {
+    let Some(end) = address.checked_add(len.max(1)) else { return Ok(None) };
     if crate::pieces::holds(address, len) {
-        return crate::pieces::answer(address)
-            .map(|s| (s, address, address.saturating_add(1), end));
+        return Ok(crate::pieces::answer(address)
+            .map(|s| (s, address, address.saturating_add(1), end)));
     }
     #[cfg(feature = "diagnostics")]
     if crate::pager::in_arena(address as usize, 1) {
@@ -5131,7 +5131,7 @@ pub(crate) fn find_with_span(address: u64, len: u64) -> Option<(Arc<Shadow>, u64
     if let Some(hit) = kept_with_span(address, end) {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
-        return Some(hit);
+        return Ok(Some(hit));
     }
     // Fast read-lock lookup returning the full `holding_span` when already materialized.
     {
@@ -5152,10 +5152,10 @@ pub(crate) fn find_with_span(address: u64, len: u64) -> Option<(Arc<Shadow>, u64
                         });
                     }
                     note_small(shadow);
-                    return Some((shadow.clone(), from, until, entry.end));
+                    return Ok(Some((shadow.clone(), from, until, entry.end)));
                 }
                 if let Some(object) = &entry.object && object.in_class() {
-                    return Some((shadow.clone(), address, address.saturating_add(1), end));
+                    return Ok(Some((shadow.clone(), address, address.saturating_add(1), end)));
                 }
             }
         }
@@ -5167,7 +5167,13 @@ pub(crate) fn find_with_span(address: u64, len: u64) -> Option<(Arc<Shadow>, u64
             kept.retain(|k| k.opened == opened);
         }
     });
-    lookup(address, len, end).ok().flatten().map(|s| (s, address, address.saturating_add(1), end))
+    lookup(address, len, end).map(|s| s.map(|s| (s, address, address.saturating_add(1), end)))
+}
+ 
+/// Best-effort span lookup for callers that can tolerate a missing copy.
+#[track_caller]
+pub(crate) fn find_with_span(address: u64, len: u64) -> Option<(Arc<Shadow>, u64, u64, u64)> {
+    try_find_with_span(address, len).ok().flatten()
 }
 
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an
