@@ -2446,6 +2446,26 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+/// Appends the plain pieces from a final-range refresh, or the whole
+/// gap when no final range was refreshed. Returns whether a final range
+/// was handled, matching the caller's original any accounting.
+fn append_final_refresh_pieces(
+    out: &mut Vec<(usize, usize, (usize, usize))>,
+    gap: (usize, usize),
+    plain: Option<Vec<(usize, usize)>>,
+) -> bool {
+    match plain {
+        Some(plain) => {
+            out.extend(plain.into_iter().map(|(from, to)| (from, to, gap)));
+            true
+        }
+        None => {
+            out.push((gap.0, gap.1, gap));
+            false
+        }
+    }
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -3741,26 +3761,6 @@ impl Shadow {
             result
         })
     }
-
-/// Appends the plain pieces from a final-range refresh, or the whole
-/// gap when no final range was refreshed. Returns whether a final range
-/// was handled, matching the caller's original any accounting.
-fn append_final_refresh_pieces(
-    out: &mut Vec<(usize, usize, (usize, usize))>,
-    gap: (usize, usize),
-    plain: Option<Vec<(usize, usize)>>,
-) -> bool {
-    match plain {
-        Some(plain) => {
-            out.extend(plain.into_iter().map(|(from, to)| (from, to, gap)));
-            true
-        }
-        None => {
-            out.push((gap.0, gap.1, gap));
-            false
-        }
-    }
-}
 
     /// Brings `pieces` (in order, apart; each with the gap of
     /// [`Shadow::update`] it lies in) up to date as [`Shadow::update_free`]
