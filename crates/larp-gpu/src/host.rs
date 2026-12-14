@@ -18952,7 +18952,7 @@ mod lazy_touch_and_submit_tests {
         let mut backs = SubmissionBacks::new();
         backs.extend([(0, 16), (32, 64)]);
         let writes = SubmissionWrites::new();
-        let mut closed = ClosedBatch::new();
+        let closed = ClosedBatch::new();
         assert!(closed.capacity() >= 2 && closed.is_empty());
         assert!(ranges.capacity() >= 4 && ranges.len() == 2);
         assert!(backs.capacity() >= 4 && backs.len() == 2);
