@@ -548,6 +548,8 @@ pub(crate) struct Recording {
 
 // Only allocated for LARP_THIN_TRACE_MS. Times span the recording's entire
 // lifetime and overlap the submission, so they must never be added to it.
+type SlowCommand = (u64, u64, u64); // opcode, call index in chunk, microseconds
+
 #[derive(Default, Clone, Copy)]
 struct RecordingTrace {
     queued: Option<std::time::Instant>,
@@ -555,6 +557,7 @@ struct RecordingTrace {
     queue_us: u64,
     translate_us: u64,
     longest_chunk_us: u64,
+    longest_command: Option<SlowCommand>,
     handoffs: usize,
 }
 
@@ -568,6 +571,14 @@ impl RecordingTrace {
     fn chunk(&mut self, us: u64) {
         self.translate_us += us;
         self.longest_chunk_us = self.longest_chunk_us.max(us);
+    }
+
+    fn command(&mut self, command: Option<SlowCommand>) {
+        if let Some(command) = command
+            && self.longest_command.is_none_or(|old| command.2 > old.2)
+        {
+            self.longest_command = Some(command);
+        }
     }
 }
 
@@ -757,16 +768,17 @@ impl Recording {
     /// completion with taking the next chunk under a single `self.inner` lock.
     fn run(self: &Arc<Self>, worker: bool) -> Option<Arc<Self>> {
         let mut completed = 0usize;
-        let mut prev: Option<(Vec<u64>, bool)> = None;
+        let mut prev: Option<(Vec<u64>, bool, Option<SlowCommand>)> = None;
         let tracing = trace_us() != 0;
         let mut chunk_us = 0u64;
         let mut back: This = std::ptr::null();
         loop {
             let (chunk, wake_done) = {
                 let mut inner = held(&self.inner);
-                if let Some((done_chunk, closed)) = prev.take() {
+                if let Some((done_chunk, closed, slowest_command)) = prev.take() {
                     if let Some(t) = &mut inner.trace {
                         t.chunk(chunk_us);
+                        t.command(slowest_command);
                         if closed {
                             t.finished = Some(std::time::Instant::now());
                         }
@@ -856,11 +868,11 @@ impl Recording {
             }
             // (A global table is read under [`reading`], at each draw.)
             let start = tracing.then(std::time::Instant::now);
-            let (_calls, closed) = translate(back, &chunk, &self.abandoned);
+            let (_calls, closed, slowest_command) = translate(back, &chunk, &self.abandoned, tracing);
             if let Some(start) = start {
                 chunk_us = start.elapsed().as_micros() as u64;
             }
-            prev = Some((chunk, closed));
+            prev = Some((chunk, closed, slowest_command));
         }
     }
 }
@@ -1215,6 +1227,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 queue_us = t.queue_us,
                 translate_us = t.translate_us,
                 longest_chunk_us = t.longest_chunk_us,
+                longest_command = t.longest_command.map_or("none", |(op, _, _)| command_name(op)),
+                longest_command_opcode = t.longest_command.map(|(op, _, _)| op),
+                longest_command_call = t.longest_command.map(|(_, call, _)| call),
+                longest_command_us = t.longest_command.map(|(_, _, us)| us),
                 handoffs = t.handoffs, chunks,
                 "deferred lists: lifetime of the last recording to finish in this batch"
             );
@@ -1836,14 +1852,103 @@ fn commands(mut stream: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
     })
 }
 
-/// Makes the calls of a stream on `list`: how many, and whether the last
-/// one closed it. A recording let go of passes its calls over (all but
-/// its reset and close, and the upload blocks it took).
-fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+/// Record per-command cost only when `LARP_THIN_TRACE_MS` is enabled.
+#[inline]
+fn note_command_time(
+    started: Option<std::time::Instant>,
+    opcode: u64,
+    call: u64,
+    slowest: &mut Option<SlowCommand>,
+) {
+    let Some(started) = started else { return };
+    let us = started.elapsed().as_micros() as u64;
+    if slowest.is_none_or(|old| us > old.2) {
+        *slowest = Some((opcode, call, us));
+    }
+}
+
+/// Names for command opcodes in deferred-list diagnostics.
+fn command_name(opcode: u64) -> &'static str {
+    match opcode {
+        x if x == Plain::TOPOLOGY as u64 => "TOPOLOGY",
+        x if x == Plain::STENCIL_REF as u64 => "STENCIL_REF",
+        x if x == Plain::DEPTH_BOUNDS as u64 => "DEPTH_BOUNDS",
+        x if x == Plain::QUAD_MASK as u64 => "QUAD_MASK",
+        x if x == Plain::COMPUTE_CONSTANT as u64 => "COMPUTE_CONSTANT",
+        x if x == Plain::GRAPHICS_CONSTANT as u64 => "GRAPHICS_CONSTANT",
+        x if x == Plain::COMPUTE_VIEW as u64 => "COMPUTE_VIEW",
+        x if x == Plain::GRAPHICS_VIEW as u64 => "GRAPHICS_VIEW",
+        x if x == Plain::SET_PIPELINE as u64 => "SET_PIPELINE",
+        x if x == Plain::DRAW as u64 => "DRAW",
+        x if x == Plain::DRAW_INDEXED as u64 => "DRAW_INDEXED",
+        x if x == Plain::DISPATCH as u64 => "DISPATCH",
+        x if x == Plain::DISPATCH_X as u64 => "DISPATCH_X",
+        x if x == Plain::DISPATCH_MESH as u64 => "DISPATCH_MESH",
+        x if x == Plain::DISPATCH_MESH_X as u64 => "DISPATCH_MESH_X",
+        x if x == Plain::COPY_BUFFER as u64 => "COPY_BUFFER",
+        x if x == Plain::COPY_RESOURCE as u64 => "COPY_RESOURCE",
+        x if x == Plain::COPY_RESOURCE_X as u64 => "COPY_RESOURCE_X",
+        x if x == Plain::COPY_MEMORY as u64 => "COPY_MEMORY",
+        x if x == Plain::RESOLVE as u64 => "RESOLVE",
+        x if x == Plain::BEGIN_QUERY as u64 => "BEGIN_QUERY",
+        x if x == Plain::END_QUERY as u64 => "END_QUERY",
+        x if x == Plain::RESOLVE_QUERIES as u64 => "RESOLVE_QUERIES",
+        x if x == Plain::EXECUTE_INDIRECT as u64 => "EXECUTE_INDIRECT",
+        x if x == Plain::WRITE32 as u64 => "WRITE32",
+        x if x == Plain::WRITE64 as u64 => "WRITE64",
+        x if x == Plain::WAIT_VALUE as u64 => "WAIT_VALUE",
+        x if x == Plain::WAIT_VALUE64 as u64 => "WAIT_VALUE64",
+        x if x == Plain::SYNC_CACHE as u64 => "SYNC_CACHE",
+        x if x == Plain::SYNC_WAIT as u64 => "SYNC_WAIT",
+        RESET => "RESET",
+        CLOSE => "CLOSE",
+        UPLOAD => "UPLOAD",
+        BARRIER => "BARRIER",
+        BARRIER_GROUPS => "BARRIER_GROUPS",
+        VIEWPORTS => "VIEWPORTS",
+        SCISSORS => "SCISSORS",
+        BLEND_FACTOR => "BLEND_FACTOR",
+        HEAPS => "HEAPS",
+        COMPUTE_CONSTANTS => "COMPUTE_CONSTANTS",
+        GRAPHICS_CONSTANTS => "GRAPHICS_CONSTANTS",
+        INDEX_BUFFER => "INDEX_BUFFER",
+        VERTEX_BUFFERS => "VERTEX_BUFFERS",
+        TARGETS => "TARGETS",
+        CLEAR_RTV => "CLEAR_RTV",
+        CLEAR_DSV => "CLEAR_DSV",
+        COPY_TEXTURE => "COPY_TEXTURE",
+        TABLE => "TABLE",
+        ROOT_VIEW => "ROOT_VIEW",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Makes the calls of a stream on `list`: how many, whether the last
+/// one closed it, and (only when explicitly tracing) the slowest command.
+fn translate(
+    list: This,
+    stream: &[u64],
+    abandoned: &AtomicBool,
+    profile_commands: bool,
+) -> (u64, bool, Option<SlowCommand>) {
+    if profile_commands {
+        translate_inner::<true>(list, stream, abandoned)
+    } else {
+        translate_inner::<false>(list, stream, abandoned)
+    }
+}
+
+fn translate_inner<const PROFILE_COMMANDS: bool>(
+    list: This,
+    stream: &[u64],
+    abandoned: &AtomicBool,
+) -> (u64, bool, Option<SlowCommand>) {
     let (mut calls, mut closed) = (0, false);
     let mut skip = abandoned.load(Acquire);
+    let mut slowest_command = None;
     for (op, w) in commands(stream) {
         calls += 1;
+        let started = PROFILE_COMMANDS.then(std::time::Instant::now);
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
         }
@@ -1856,12 +1961,21 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             if back.host.is_some() && !skip {
                 back.state.lock().unwrap_or_else(|e| e.into_inner()).upload_block(place, size);
             }
+            if PROFILE_COMMANDS {
+                note_command_time(started, op, calls, &mut slowest_command);
+            }
             continue;
         }
         if skip && op != CLOSE && op != RESET {
+            if PROFILE_COMMANDS {
+                note_command_time(started, op, calls, &mut slowest_command);
+            }
             continue;
         }
         if run_plain(op, list, w) {
+            if PROFILE_COMMANDS {
+                note_command_time(started, op, calls, &mut slowest_command);
+            }
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
@@ -1882,6 +1996,9 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                 let carried = w.get(1) == Some(&1);
                 if !carried {
                     super::barrier_groups(list, n as u32, std::ptr::null());
+                    if PROFILE_COMMANDS {
+                        note_command_time(started, op, calls, &mut slowest_command);
+                    }
                     continue;
                 }
                 let mut groups: Vec<Group> = Vec::with_capacity(n);
@@ -1960,8 +2077,11 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             }
             _ => {}
         }
+        if PROFILE_COMMANDS {
+            note_command_time(started, op, calls, &mut slowest_command);
+        }
     }
-    (calls, closed)
+    (calls, closed, slowest_command)
 }
 
 /// The table of a list whose calls are written down: that of the others
@@ -2314,6 +2434,23 @@ mod pool_tests {
         assert!(pool.bytes <= POOL_BYTES);
         while pool.take().is_some() {}
         assert_eq!(pool.bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod trace_command_tests {
+    use super::{RecordingTrace, command_name};
+
+    #[test]
+    fn records_only_the_slowest_command_and_names_its_opcode() {
+        let mut trace = RecordingTrace::default();
+        trace.command(Some((7, 12, 35)));
+        trace.command(Some((10, 44, 8)));
+        trace.command(Some((41, 61, 46000)));
+        trace.command(None);
+        assert_eq!(trace.longest_command, Some((41, 61, 46000)));
+        assert_eq!(command_name(47), "TABLE");
+        assert_eq!(command_name(9), "DRAW");
     }
 }
 
