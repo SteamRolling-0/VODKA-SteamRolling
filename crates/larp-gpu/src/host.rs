@@ -8943,9 +8943,12 @@ impl Host {
             texture: ID3D12Resource,
             state: D3D12_RESOURCE_STATES,
         }
+        // Inline the common small mip batches; larger batches spill to the
+        // heap without changing ordering or the O(1) pointer-index lookup.
+        type SeenItems = smallvec::SmallVec<[Seen; 8]>;
         // O(1) lookup by Arc pointer address (larpcity #4404) replacing O(N) Arc::ptr_eq scan.
         fn find(
-            seen: &mut Vec<Seen>,
+            seen: &mut SeenItems,
             seen_idx: &mut FastMap<usize, usize>,
             hosted: &std::sync::Arc<Hosted>,
         ) -> Option<usize> {
@@ -8972,11 +8975,11 @@ impl Host {
             fail(format_args!("no host list for the mip handles' copies"));
         };
         crate::cardzones::layer(&list, ahead, "layer: mip handles' copies");
-        let mut seen: Vec<Seen> = Vec::new();
+        let mut seen = SeenItems::new();
         let mut seen_idx: FastMap<usize, usize> = FastMap::default();
-        let mut shows = Vec::new();
-        let mut buffers = Vec::new();
-        let mut gpu_holds = Vec::new();
+        let mut shows = smallvec::SmallVec::<[_; 8]>::new();
+        let mut buffers = smallvec::SmallVec::<[_; 8]>::new();
+        let mut gpu_holds = smallvec::SmallVec::<[_; 8]>::new();
         // Pre-resolve every op's texture index once in O(1) so wave-batched
         // barriers can run without re-hashing or re-allocating.
         enum ResolvedOp {
@@ -9019,10 +9022,12 @@ impl Host {
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                let mut barriers = Vec::new();
+                // Reserve once for the maximum number of unique resources
+                // and operations in this batch; wave flushes then reuse capacity.
+                let mut barriers = Vec::with_capacity(seen.len());
                 let mut wave_state: Vec<Option<D3D12_RESOURCE_STATES>> = vec![None; seen.len()];
-                let mut wave_touched: Vec<usize> = Vec::new();
-                let mut wave_ops: Vec<ResolvedOp> = Vec::new();
+                let mut wave_touched: Vec<usize> = Vec::with_capacity(seen.len());
+                let mut wave_ops: Vec<ResolvedOp> = Vec::with_capacity(resolved.len());
                 let flush_wave = |seen: &mut [Seen],
                                   wave_state: &mut [Option<D3D12_RESOURCE_STATES>],
                                   wave_touched: &mut Vec<usize>,
