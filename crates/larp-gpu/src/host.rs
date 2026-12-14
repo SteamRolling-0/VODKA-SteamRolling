@@ -2296,21 +2296,6 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         larp_shader::emit::set_host_nvidia(nvidia);
         larp_shader::emit::set_host_amd(amd);
         larp_shader::emit::set_host_rdna2(rdna2);
-        let mut options4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
-        let native_fp16 = device
-            .CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS4,
-                (&raw mut options4).cast(),
-                size_of_val(&options4) as u32,
-            )
-            .is_ok()
-            && options4.Native16BitShaderOpsSupported.as_bool();
-        larp_shader::emit::set_host_native_fp16(native_fp16);
-        tracing::info!(
-            supported = native_fp16,
-            enabled = larp_shader::emit::native_fp16_enabled(),
-            "host device: native 16-bit shader ops"
-        );
         let rx_9000 = larp_shader::emit::set_host_rx_9000(desc.VendorId, desc.DeviceId);
         if amd {
             crate::pipeline::set_glass_safe_device(desc.DeviceId);
@@ -5135,6 +5120,38 @@ fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
 /// 64 KiB piece; the compare hashes the whole piece for each and stores
 /// the hash, so the second of them may find it stored already and not
 /// flag it.
+fn outside_into(
+    from: usize,
+    to: usize,
+    covered: &mut Vec<(usize, usize)>,
+    outside: &mut Vec<(usize, usize)>,
+) {
+    outside.clear();
+    if from >= to {
+        return;
+    }
+    covered.sort_unstable();
+    let mut next = from;
+    for &(a, b) in covered.iter() {
+        let a = a.max(from);
+        let b = b.min(to);
+        if a >= b || b <= next {
+            continue;
+        }
+        if next < a {
+            outside.push((next, a));
+        }
+        next = b;
+        if next >= to {
+            break;
+        }
+    }
+    if next < to {
+        outside.push((next, to));
+    }
+}
+
+/// The pieces fetched after a flight, excluding newer data already sent to the card.
 fn flagged_pieces_into(
     flags: &[(usize, u32, bool)],
     fetched: &mut std::collections::HashSet<(usize, u32)>,
@@ -9858,7 +9875,7 @@ impl Host {
             }) {
                 whole.push(shadow.clone());
                 if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                    dirty.push((shadow.clone(), crate::shadow::CardDirtyRanges::new()));
+                    dirty.push((shadow.clone(), Vec::new()));
                 }
             }
         }
