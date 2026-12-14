@@ -7774,7 +7774,6 @@ fn hand_back(back: &[Declared]) {
         clear_and_trim_scratch(work, 4096);
         clear_and_trim_scratch(sorted, 4096);
         clear_and_trim_scratch(spans, 4096);
-        clear_and_trim_scratch(now, 4 << 20);
         clear_and_trim_scratch(title, 4 << 20);
         clear_and_trim_scratch(runs, 16384);
         clear_and_trim_scratch(failed, 16384);
