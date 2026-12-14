@@ -9802,9 +9802,10 @@ impl Host {
     ) -> Option<CardPlan> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
-        // The ranges this submission's shaders may write, per copy in card memory.
-        let declared: Vec<Declared> =
-            back.iter().filter(|(s, _)| s.carded()).map(|(s, r)| (s.clone(), r.clone())).collect();
+        // Keep the transferable batch as the source of truth. The carded
+        // subset is only visited here, so avoid cloning every Arc/range list
+        // into a temporary Vec before planning the compare.
+        let has_declared = back.iter().any(|(shadow, _)| shadow.carded());
         // The compute flights in the air the sends below go behind
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
@@ -9839,7 +9840,7 @@ impl Host {
         // The submission's copies between host copies ([`copy_late`],
         // [`refresh_late`]).
         let copies = CARD_COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));
-        if declared.is_empty() && dirty.is_empty() && copies.is_empty() {
+        if !has_declared && dirty.is_empty() && copies.is_empty() {
             return None;
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -9847,7 +9848,7 @@ impl Host {
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
-        for (shadow, _) in &declared {
+        for (shadow, _) in back.iter().filter(|(shadow, _)| shadow.carded()) {
             if shadow.card_make_before(|size| {
                 let before = self.uav_buffer(Pool::Copies, crate::shadow::card_hash_bytes(size))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
@@ -10061,7 +10062,8 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
         let mut compares = CardCompares::new(work.taken, work.differs.2);
-        for (shadow, mut ranges) in declared {
+        for (shadow, ranges) in back.iter().filter(|(shadow, _)| shadow.carded()) {
+            let mut ranges = ranges.clone();
             join_declared_ranges(&mut ranges);
             let owner = plan.ranges.len();
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
