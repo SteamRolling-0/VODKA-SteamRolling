@@ -1940,12 +1940,16 @@ const GOING_FRAMES: u64 = 3;
 /// Retire the completed, sufficiently old prefix of the dropped-texture queue.
 /// Entries are appended under the MIPS lock with nondecreasing submission and
 /// frame counters, so a later entry can never expire before an earlier one.
-fn retire_going(going: &mut VecDeque<(u64, u64, u64)>, finished: u64, frame: u64) {
+fn retire_going(going: &mut VecDeque<(u64, u64, u64)>, finished: u64, frame: u64) -> u64 {
+    let mut retired_bytes = 0u64;
     while going.front().is_some_and(|&(started, at, _)| {
         finished >= started && frame.saturating_sub(at) >= GOING_FRAMES
     }) {
-        going.pop_front();
+        if let Some((_, _, bytes)) = going.pop_front() {
+            retired_bytes = retired_bytes.saturating_add(bytes);
+        }
     }
+    retired_bytes
 }
 
 /// A texture of the store.
@@ -1974,6 +1978,8 @@ struct Store {
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
+    /// Bytes in `going`: updated with each queue push and FIFO retirement.
+    going_bytes: u64,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
@@ -2069,7 +2075,9 @@ impl Store {
         }
         self.looked = Some(frame);
         let finished = crate::host::finished();
-        retire_going(&mut self.going, finished, frame);
+        let retired_bytes = retire_going(&mut self.going, finished, frame);
+        debug_assert!(self.going_bytes >= retired_bytes);
+        self.going_bytes = self.going_bytes.saturating_sub(retired_bytes);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
@@ -2082,11 +2090,10 @@ impl Store {
         if asked == 0 {
             return;
         }
-        // Only sum the bytes waiting to retire when pressure actually needs
-        // them; the common no-pressure frame avoids another queue traversal.
-        let going: u64 = self.going.iter().map(|entry| entry.2).sum();
+        // Maintained by drop_named() and retire_going(): pressure can account
+        // for pending frees without walking the queue.
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
+        let mut free = heaps.saturating_sub(taken) + self.going_bytes;
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
@@ -2134,6 +2141,7 @@ impl Store {
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        self.going_bytes = self.going_bytes.saturating_add(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
@@ -3679,13 +3687,13 @@ mod going_tests {
             (5, 3, 300),
         ]);
 
-        retire_going(&mut going, 2, 4);
+        assert_eq!(retire_going(&mut going, 2, 4), 100);
         assert_eq!(going, VecDeque::from([(4, 2, 200), (5, 3, 300)]));
 
-        retire_going(&mut going, 4, 5);
+        assert_eq!(retire_going(&mut going, 4, 5), 200);
         assert_eq!(going, VecDeque::from([(5, 3, 300)]));
 
-        retire_going(&mut going, 5, 6);
+        assert_eq!(retire_going(&mut going, 5, 6), 300);
         assert!(going.is_empty());
     }
 
@@ -3696,10 +3704,10 @@ mod going_tests {
             (1, 11, 200),
         ]);
 
-        retire_going(&mut going, 1, 12);
+        assert_eq!(retire_going(&mut going, 1, 12), 0);
         assert_eq!(going, VecDeque::from([(1, 10, 100), (1, 11, 200)]));
 
-        retire_going(&mut going, 1, 13);
+        assert_eq!(retire_going(&mut going, 1, 13), 100);
         assert_eq!(going, VecDeque::from([(1, 11, 200)]));
     }
 }
