@@ -1967,11 +1967,15 @@ fn translate_inner<const PROFILE_COMMANDS: bool>(
             continue;
         }
         if skip && op != CLOSE && op != RESET {
-            note_command_time(started, op, calls, &mut slowest_command);
+            if PROFILE_COMMANDS {
+                note_command_time(started, op, calls, &mut slowest_command);
+            }
             continue;
         }
         if run_plain(op, list, w) {
-            note_command_time(started, op, calls, &mut slowest_command);
+            if PROFILE_COMMANDS {
+                note_command_time(started, op, calls, &mut slowest_command);
+            }
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
@@ -1992,7 +1996,9 @@ fn translate_inner<const PROFILE_COMMANDS: bool>(
                 let carried = w.get(1) == Some(&1);
                 if !carried {
                     super::barrier_groups(list, n as u32, std::ptr::null());
-                    note_command_time(started, op, calls, &mut slowest_command);
+                    if PROFILE_COMMANDS {
+                        note_command_time(started, op, calls, &mut slowest_command);
+                    }
                     continue;
                 }
                 let mut groups: Vec<Group> = Vec::with_capacity(n);
@@ -2071,7 +2077,9 @@ fn translate_inner<const PROFILE_COMMANDS: bool>(
             }
             _ => {}
         }
-        note_command_time(started, op, calls, &mut slowest_command);
+        if PROFILE_COMMANDS {
+            note_command_time(started, op, calls, &mut slowest_command);
+        }
     }
     (calls, closed, slowest_command)
 }
