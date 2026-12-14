@@ -5120,6 +5120,26 @@ fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
 /// 64 KiB piece; the compare hashes the whole piece for each and stores
 /// the hash, so the second of them may find it stored already and not
 /// flag it.
+/// Default-on runtime optimization flag (mirrors Whiskey's `optimization`).
+fn opt_flag(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| {
+        !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false")
+    })
+}
+
+/// `LARP_TWIN_VERSIONING` (default on): multi-pair depth/twin sync tracking
+/// and per-resource invalidation so unrelated writes do not force redundant copies.
+pub(crate) fn twin_versioning() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| opt_flag("LARP_TWIN_VERSIONING"))
+}
+
+/// Allow a wholly empty padded SRV to use the shared zero buffer.
+pub(crate) fn shadow_pad_elide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| opt_flag("LARP_SHADOW_PAD_ELIDE"))
+}
+
 fn outside_into(
     from: usize,
     to: usize,
@@ -10669,7 +10689,7 @@ impl Host {
                                 })
                                 .map(|b| (b.1, b.2)),
                         );
-                        crate::shadow::outside_into(
+                        outside_into(
                             lo,
                             hi,
                             &mut scratch.inflight_newer,
