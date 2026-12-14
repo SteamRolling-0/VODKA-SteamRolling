@@ -174,14 +174,20 @@ mod store_name_tests {
 
 /// Adds every root-descriptor parameter that can supply a stored resource.
 /// Phi/select/lane alternatives are all included: this is a safe superset.
-fn note_root_descriptor_slots(source: &Source, layout: &[RootParam], slots: &mut Vec<u8>) {
+/// Returns false when a built descriptor names a missing root parameter.
+fn note_root_descriptor_slots(source: &Source, layout: &[RootParam], slots: &mut Vec<u8>) -> bool {
+    let mut complete = true;
     for source in source.leaves() {
         let Source::Built { address, .. } = source else { continue };
-        let Some(param) = layout.get(address.param) else { continue };
+        let Some(param) = layout.get(address.param) else {
+            complete = false;
+            continue;
+        };
         if param.root == RootType::Descriptor && !slots.contains(&param.slot) {
             slots.push(param.slot);
         }
     }
+    complete
 }
 
 /// Finds the table entry behind a descriptor store. A dynamic index is
@@ -409,7 +415,9 @@ pub fn track(
                     offset.push((v, load));
                 }
                 if role == Role::Resource && is_store_or_atomic(inst.name()) {
-                    note_root_descriptor_slots(&source, layout, &mut out.root_uav_writes);
+                    let root_writes_complete =
+                        note_root_descriptor_slots(&source, layout, &mut out.root_uav_writes);
+                    out.root_uav_writes_complete &= root_writes_complete;
                     note_table_uav_writes(
                         &source,
                         layout,
@@ -2977,7 +2985,7 @@ mod root_uav_write_tests {
     fn records_root_descriptor_store_sources() {
         let layout = [root(3)];
         let mut slots = Vec::new();
-        note_root_descriptor_slots(&built(0), &layout, &mut slots);
+        assert!(note_root_descriptor_slots(&built(0), &layout, &mut slots));
         assert_eq!(slots, [3]);
     }
 
@@ -2990,7 +2998,7 @@ mod root_uav_write_tests {
             words: [0; 2],
         };
         let mut slots = Vec::new();
-        note_root_descriptor_slots(&source, &layout, &mut slots);
+        assert!(note_root_descriptor_slots(&source, &layout, &mut slots));
         assert_eq!(slots, [9]);
     }
 
@@ -3005,8 +3013,15 @@ mod root_uav_write_tests {
             }],
         };
         let mut slots = Vec::new();
-        note_root_descriptor_slots(&source, &layout, &mut slots);
+        assert!(note_root_descriptor_slots(&source, &layout, &mut slots));
         assert_eq!(slots, [3, 7]);
+    }
+
+    #[test]
+    fn a_missing_root_parameter_keeps_broad_write_fallback() {
+        let mut slots = Vec::new();
+        assert!(!note_root_descriptor_slots(&built(1), &[root(3)], &mut slots));
+        assert!(slots.is_empty());
     }
 
     #[test]
@@ -3020,12 +3035,12 @@ mod root_uav_write_tests {
             slot: 5,
         }];
         let mut slots = Vec::new();
-        note_root_descriptor_slots(&built(0), &layout, &mut slots);
-        note_root_descriptor_slots(
+        assert!(note_root_descriptor_slots(&built(0), &layout, &mut slots));
+        assert!(note_root_descriptor_slots(
             &Source::Loaded { load: (1, 2), first: 0 },
             &layout,
             &mut slots,
-        );
+        ));
         assert!(slots.is_empty());
     }
 
@@ -3037,7 +3052,7 @@ mod root_uav_write_tests {
             args: vec![built(0), built(0)],
         };
         let mut slots = Vec::new();
-        note_root_descriptor_slots(&source, &layout, &mut slots);
+        assert!(note_root_descriptor_slots(&source, &layout, &mut slots));
         assert_eq!(slots, [3]);
     }
 }
