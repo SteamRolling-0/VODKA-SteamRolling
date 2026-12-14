@@ -9339,15 +9339,20 @@ impl Host {
         self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize))));
         // Each texture is taken once to the copy layout and once out of it.
         let mut seen = InlineSet::<usize>::default();
-        let mut to_copy = Vec::new();
-        let mut back = Vec::new();
-        for u in &uploads {
-            if !seen.insert(std::sync::Arc::as_ptr(&u.host) as usize) {
+        let mut to_copy =
+            smallvec::SmallVec::<[crate::barriers::Texture; 8]>::new();
+        let mut back =
+            smallvec::SmallVec::<[crate::barriers::Texture; 8]>::new();
+        for upload in &uploads {
+            if !seen.insert(std::sync::Arc::as_ptr(&upload.host) as usize) {
                 continue;
             }
-            let (there, from) = crate::barriers::bracket(&u.host, crate::barriers::ACCESS_COPY_DEST);
-            to_copy.extend(there);
-            back.extend(from);
+            crate::barriers::bracket_into(
+                &upload.host,
+                crate::barriers::ACCESS_COPY_DEST,
+                &mut to_copy,
+                &mut back,
+            );
         }
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
