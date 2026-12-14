@@ -214,6 +214,9 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | --- | --- |
 | `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
 | `LARP_FP16_FULL=1` | Opt in to native 16-bit shader arithmetic when the selected D3D12 device reports support. Off by default until the title's shader set is validated on the target driver; `=0` explicitly disables it. Fused operations and unsupported modes retain FP32 lowering. |
+| `LARP_PRECISE_TABLE_UAV_WRITES=0` | Disable exact descriptor-table UAV write tracking. Default is automatic when analysis is complete; dynamic, unresolved or incomplete tables retain broad tracking. |
+| `LARP_PRECISE_ROOT_UAV_WRITES=0` | Disable exact root-UAV write-slot tracking. Default is automatic only for complete, non-replaced shader analysis; otherwise broad tracking remains. |
+| `LARP_PRECISE_MEMORY_WRITES=0` | Disable exact static raw-address write ranges. Default is automatic only when every store has a known, in-bounds range; dynamic or unknown stores retain broad fallback. |
 | `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU copies when free system memory drops below 768 MiB. Off by default. Host copies may take more memory and run slower. |
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
