@@ -655,6 +655,18 @@ pub(crate) enum Maker {
 }
 
 impl Hosted {
+    #[cfg(test)]
+    pub(crate) fn for_compaction_test(heap: u64) -> Arc<Self> {
+        let h = Self::described(Default::default(), [0; 14], MIP_HANDLE);
+        h.heap.store(heap, Relaxed);
+        Arc::new(h)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failed_for_test(&self) {
+        assert!(self.made.set(None).is_ok());
+    }
+
     /// For the levels of `shape`: described, not made yet. `None`: the
     /// description is no texture's.
     fn make(shape: &Shape, kind: usize) -> Option<Hosted> {
