@@ -1596,6 +1596,9 @@ impl<T: Send + 'static> Ahead<T> {
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
 
+/// One CPU-detiled subresource and its placed upload footprint.
+type CpuDetilePart = (u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64);
+
 /// What a buffer's detiling made.
 struct Detiled {
     upload: Option<Op>,
@@ -1733,21 +1736,44 @@ fn relocated(
 /// The bytes detiled are counted in `count`. With `hashes`, each piece
 /// detiled is hashed ([`Detiled::hashes`]).
 #[allow(clippy::too_many_arguments)]
-/// Groups parts by their texture slice, preserving their original order
-/// within each slice. The common one-slice case avoids per-part bucket moves.
-fn group_by_slice<T>(parts: Vec<T>, slice_of: impl Fn(&T) -> u32) -> BTreeMap<u32, Vec<T>> {
+/// Groups parts by slice with inline storage for the common small array case.
+/// The single-slice fast path moves the input batch directly into one group;
+/// larger slice counts spill to the shared inline-to-hash index and are sorted
+/// afterwards to preserve the old BTreeMap iteration order.
+type SliceGroup<T> = (u32, smallvec::SmallVec<[T; 4]>);
+type SliceGroups<T> = smallvec::SmallVec<[SliceGroup<T>; 4]>;
+
+fn group_by_slice<T>(
+    parts: smallvec::SmallVec<[T; 4]>,
+    slice_of: impl Fn(&T) -> u32,
+) -> SliceGroups<T> {
     let Some(first) = parts.first() else {
-        return BTreeMap::new();
+        return SliceGroups::new();
     };
     let first_slice = slice_of(first);
     if parts.iter().all(|part| slice_of(part) == first_slice) {
-        return BTreeMap::from([(first_slice, parts)]);
+        let mut grouped = SliceGroups::new();
+        grouped.push((first_slice, parts));
+        return grouped;
     }
-    let mut grouped = BTreeMap::new();
+
+    let mut grouped = SliceGroups::new();
+    let mut by_slice = crate::host::InlineMap::<u32, usize>::default();
     for part in parts {
         let slice = slice_of(&part);
-        grouped.entry(slice).or_insert_with(Vec::new).push(part);
+        let index = if let Some(&index) = by_slice.get(&slice) {
+            index
+        } else {
+            let index = grouped.len();
+            by_slice.insert(slice, index);
+            grouped.push((slice, smallvec::SmallVec::new()));
+            index
+        };
+        grouped[index].1.push(part);
     }
+    // Preserve the old BTreeMap's ascending slice order after using the
+    // inline/hash lookup to avoid per-slice tree nodes.
+    grouped.sort_unstable_by_key(|(slice, _)| *slice);
     grouped
 }
 
@@ -1830,7 +1856,7 @@ fn detile(
     // Every other eligible piece is detiled by compute instead; a piece whose
     // GPU preparation declines (kill-switch, no pass, no scratch) stays here
     // and is detiled by the CPU as before.
-    let mut cpu_parts = Vec::new();
+    let mut cpu_parts = smallvec::SmallVec::<[CpuDetilePart; 4]>::new();
     for (level, slice, sub, f, rows, row_bytes, n) in parts {
         let source = (|| {
             if !gpu || cpu || hashes { return None; }
@@ -1881,7 +1907,7 @@ fn detile(
         };
         let (r, in_layout): (&larp_formats::texture::Layout, u32) =
             relocated_layout.as_ref().map_or((layout, slice), |r| (r, 0));
-        let detile_parts: Vec<crate::texture::Part> = these
+        let detile_parts: smallvec::SmallVec<[crate::texture::Part; 4]> = these
             .iter()
             .map(|&(mip, _, _, footprint, rows, _, _)| crate::texture::Part {
                 mip: mip - shift,
@@ -4298,34 +4324,63 @@ mod read_pool_tests {
 mod slice_group_tests {
     use super::*;
 
+    fn plain(
+        groups: &SliceGroups<(u32, u32)>,
+    ) -> Vec<(u32, Vec<(u32, u32)>)> {
+        groups
+            .iter()
+            .map(|(slice, parts)| (*slice, parts.iter().copied().collect()))
+            .collect()
+    }
+
     #[test]
-    fn groups_in_slice_order_and_preserves_each_slices_mip_order() {
-        let grouped = group_by_slice(
-            vec![(2, 0), (0, 3), (1, 1), (2, 1), (0, 4), (1, 2)],
-            |part| part.0,
-        );
+    fn groups_in_slice_order_and_preserves_each_slices_part_order() {
+        let mut parts = smallvec::SmallVec::<[(u32, u32); 4]>::new();
+        parts.extend([(2, 0), (0, 3), (1, 1), (2, 1), (0, 4), (1, 2)]);
+        let grouped = group_by_slice(parts, |part| part.0);
         assert_eq!(
-            grouped.into_iter().collect::<Vec<_>>(),
+            plain(&grouped),
             vec![
                 (0, vec![(0, 3), (0, 4)]),
                 (1, vec![(1, 1), (1, 2)]),
                 (2, vec![(2, 0), (2, 1)]),
             ],
         );
+        assert_eq!(grouped.capacity(), 4, "three slice groups should stay inline");
+        assert!(grouped.iter().all(|(_, parts)| parts.capacity() == 4));
     }
 
     #[test]
-    fn single_slice_keeps_input_order() {
-        let parts = vec![(5, 2), (5, 0), (5, 1)];
-        assert_eq!(
-            group_by_slice(parts, |part| part.0).into_iter().collect::<Vec<_>>(),
-            vec![(5, vec![(5, 2), (5, 0), (5, 1)])],
-        );
+    fn single_slice_keeps_input_order_and_moves_the_batch_inline() {
+        let mut parts = smallvec::SmallVec::<[(u32, u32); 4]>::new();
+        parts.extend([(5, 2), (5, 0), (5, 1)]);
+        let grouped = group_by_slice(parts, |part| part.0);
+        assert_eq!(plain(&grouped), vec![(5, vec![(5, 2), (5, 0), (5, 1)])]);
+        assert_eq!(grouped.capacity(), 4);
+        assert_eq!(grouped[0].1.capacity(), 4);
+    }
+
+    #[test]
+    fn many_slices_spill_both_levels_without_changing_order() {
+        let mut parts = smallvec::SmallVec::<[(u32, u32); 4]>::new();
+        for slice in (0..12).rev() {
+            for item in 0..6 {
+                parts.push((slice, item));
+            }
+        }
+        let grouped = group_by_slice(parts, |part| part.0);
+        let expected = (0..12)
+            .map(|slice| (slice, (0..6).map(|item| (slice, item)).collect()))
+            .collect::<Vec<_>>();
+        assert_eq!(plain(&grouped), expected);
+        assert!(grouped.capacity() > 4, "more than four slices should spill the outer group list");
+        assert!(grouped.iter().all(|(_, parts)| parts.capacity() > 4),
+            "six parts per slice should spill each inner list");
     }
 
     #[test]
     fn empty_input_has_no_groups() {
-        let parts: Vec<(u32, u32)> = Vec::new();
+        let parts = smallvec::SmallVec::<[(u32, u32); 4]>::new();
         assert!(group_by_slice(parts, |part| part.0).is_empty());
     }
 }

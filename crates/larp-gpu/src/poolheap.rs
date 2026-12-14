@@ -410,6 +410,73 @@ unsafe impl Send for Mapping {}
 static MAPPINGS: Mutex<Vec<Mapping>> = Mutex::new(Vec::new());
 static MAPPINGS_DUE: AtomicBool = AtomicBool::new(false);
 
+/// Retain ordinary mapping batches between submissions, but discard unusually
+/// large bursts instead of pinning their storage for the whole session.
+const MAPPINGS_SPARE_MAX_BYTES: usize = 256 << 10;
+thread_local! {
+    static MAPPINGS_SPARE: std::cell::RefCell<Vec<Mapping>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_mappings() -> Vec<Mapping> {
+    let spare = MAPPINGS_SPARE.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    std::mem::replace(
+        &mut *MAPPINGS.lock().unwrap_or_else(|e| e.into_inner()),
+        spare,
+    )
+}
+
+fn recycle_mappings(mappings: Vec<Mapping>) {
+    MAPPINGS_SPARE.with(|slot| {
+        recycle_mapping_vec(slot, mappings, MAPPINGS_SPARE_MAX_BYTES);
+    });
+}
+
+fn recycle_mapping_vec<T>(
+    spare: &std::cell::RefCell<Vec<T>>,
+    mut mappings: Vec<T>,
+    max_bytes: usize,
+) {
+    // Release every resource/heap reference and nested range vector at the
+    // same point the old local mapping batch was dropped.
+    mappings.clear();
+    if mappings.capacity().saturating_mul(std::mem::size_of::<T>()) > max_bytes {
+        return;
+    }
+    let mut spare = spare.borrow_mut();
+    if spare.capacity() < mappings.capacity() {
+        *spare = mappings;
+    }
+}
+
+#[cfg(test)]
+mod mapping_scratch_tests {
+    use super::recycle_mapping_vec;
+    use std::cell::RefCell;
+
+    #[test]
+    fn completed_batches_retain_cleared_capacity_without_shrinking() {
+        let spare = RefCell::new(Vec::new());
+        let mut batch = Vec::with_capacity(64);
+        batch.extend(0..32usize);
+        recycle_mapping_vec(&spare, batch, usize::MAX);
+        assert!(spare.borrow().is_empty());
+        assert!(spare.borrow().capacity() >= 64);
+
+        recycle_mapping_vec(&spare, Vec::with_capacity(8), usize::MAX);
+        assert!(spare.borrow().is_empty());
+        assert!(spare.borrow().capacity() >= 64);
+    }
+
+    #[test]
+    fn oversized_batches_are_not_retained() {
+        let spare = RefCell::new(Vec::new());
+        recycle_mapping_vec(&spare, Vec::<u8>::with_capacity(1024), 128);
+        assert!(spare.borrow().is_empty());
+        assert_eq!(spare.borrow().capacity(), 0);
+    }
+}
+
 /// The start and count arrays required by UpdateTileMappings. Most
 /// texture mappings have only a few runs, so keep those arguments inline
 /// and allocate only when a mapping has more than eight runs.
@@ -465,8 +532,9 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !MAPPINGS_DUE.swap(false, Acquire) {
         return;
     }
-    let mappings = std::mem::take(&mut *MAPPINGS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mappings = take_mappings();
     if mappings.is_empty() {
+        recycle_mappings(mappings);
         return;
     }
     host.tiles_send(false, |queue| {
@@ -499,6 +567,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     // waits for both the tile mappings and any earlier graphics flights using
     // those physical tiles before copying into a newly mapped tiled buffer.
     host.geometry_tiles_sent();
+    recycle_mappings(mappings);
 }
 
 enum Why {
