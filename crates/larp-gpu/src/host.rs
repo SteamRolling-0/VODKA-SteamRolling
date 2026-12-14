@@ -4761,6 +4761,77 @@ impl<T: Copy + Eq + std::hash::Hash> InlineSet<T> {
     }
 }
 
+/// An index for the common small mip batches. The small linear case avoids
+/// allocating a hash table; larger batches promote to the existing fast map.
+pub(crate) struct InlineMap<K, V> {
+    inline: smallvec::SmallVec<[(K, V); 8]>,
+    overflow: Option<FastMap<K, V>>,
+}
+
+impl<K, V> Default for InlineMap<K, V> {
+    fn default() -> Self {
+        Self { inline: smallvec::SmallVec::new(), overflow: None }
+    }
+}
+
+impl<K: Copy + Eq + std::hash::Hash, V: Copy> InlineMap<K, V> {
+    pub(crate) fn get(&self, key: &K) -> Option<&V> {
+        if let Some(map) = &self.overflow {
+            return map.get(key);
+        }
+        self.inline.iter().find_map(|(stored, value)| (stored == key).then_some(value))
+    }
+
+    pub(crate) fn insert(&mut self, key: K, value: V) {
+        if let Some(map) = self.overflow.as_mut() {
+            map.insert(key, value);
+            return;
+        }
+        if let Some((_, stored)) = self.inline.iter_mut().find(|(stored, _)| *stored == key) {
+            *stored = value;
+            return;
+        }
+        if self.inline.len() < 8 {
+            self.inline.push((key, value));
+            return;
+        }
+
+        let mut map = FastMap::default();
+        map.extend(self.inline.iter().copied());
+        map.insert(key, value);
+        self.overflow = Some(map);
+    }
+}
+
+#[cfg(test)]
+mod inline_map_tests {
+    use super::InlineMap;
+
+    #[test]
+    fn small_index_stays_inline_and_promotes_without_changing_lookup() {
+        let mut index = InlineMap::<usize, usize>::default();
+        for key in 0..8 {
+            index.insert(key, key * 10);
+        }
+        assert!(index.overflow.is_none());
+        assert_eq!(index.get(&5), Some(&50));
+
+        index.insert(5, 55);
+        assert_eq!(index.get(&5), Some(&55));
+
+        index.insert(8, 80);
+        assert!(index.overflow.is_some());
+        assert_eq!(index.get(&0), Some(&0));
+        assert_eq!(index.get(&5), Some(&55));
+        assert_eq!(index.get(&8), Some(&80));
+        assert_eq!(index.get(&9), None);
+
+        index.insert(5, 500);
+        assert_eq!(index.get(&5), Some(&500));
+    }
+}
+
+
 #[cfg(test)]
 mod inline_set_tests {
     use super::InlineSet;
@@ -9014,7 +9085,7 @@ impl Host {
         // O(1) lookup by Arc pointer address (larpcity #4404) replacing O(N) Arc::ptr_eq scan.
         fn find(
             seen: &mut SeenItems,
-            seen_idx: &mut FastMap<usize, usize>,
+            seen_idx: &mut InlineMap<usize, usize>,
             hosted: &std::sync::Arc<Hosted>,
         ) -> Option<usize> {
             let key = std::sync::Arc::as_ptr(hosted) as usize;
@@ -9046,7 +9117,7 @@ impl Host {
         };
         crate::cardzones::layer(&list, ahead, "layer: mip handles' copies");
         let mut seen = SeenItems::new();
-        let mut seen_idx: FastMap<usize, usize> = FastMap::default();
+        let mut seen_idx = InlineMap::<usize, usize>::default();
         let mut shows = smallvec::SmallVec::<[_; 8]>::new();
         let mut buffers = smallvec::SmallVec::<[_; 8]>::new();
         let mut gpu_holds = smallvec::SmallVec::<[_; 8]>::new();
