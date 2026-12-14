@@ -134,6 +134,8 @@ mod texture;
 mod titleviews;
 mod planes;
 mod stall;
+#[cfg(feature = "diagnostics")]
+pub use stall::ticks;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
