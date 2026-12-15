@@ -1191,6 +1191,56 @@ mod access_tests {
     }
 
     #[test]
+    fn concurrent_direct_write_and_class_exit_never_admit_a_stale_mapping() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        // Start both operations together. Whichever takes the per-object
+        // mutex first must observe a coherent state: either the mapped-write
+        // guard is returned while the object is still eligible, or the class
+        // exit wins and the mapped-write path is refused.
+        for i in 0..128 {
+            let object = Object::new(0x20_000 + i * 0x1000, 0x200, 0, 0, Heap::WcHeap, false, false);
+            let start = Arc::new(Barrier::new(3));
+
+            let writer_object = Arc::clone(&object);
+            let writer_start = Arc::clone(&start);
+            let writer = thread::spawn(move || {
+                writer_start.wait();
+                object_direct_lock_result(&writer_object)
+            });
+
+            let exiting_object = Arc::clone(&object);
+            let exiting_start = Arc::clone(&start);
+            let exiting = thread::spawn(move || {
+                exiting_start.wait();
+                exiting_object.mark_left_guarded(Leave::ShaderWrites)
+            });
+
+            start.wait();
+            let writer_saw_eligible = writer.join().expect("writer thread should finish");
+            assert!(exiting.join().expect("class-exit thread should finish"));
+            assert!(!object.direct_upload_eligible());
+            assert!(object.direct_upload_lock().is_none());
+
+            // If the writer acquired the guard, eligibility must have been
+            // true while that guard was held. If the exit won, it must have
+            // observed the already-left object and returned no guard.
+            assert!(
+                writer_saw_eligible,
+                "a mapped-write guard must never be returned for a transitioned object"
+            );
+        }
+    }
+
+    fn object_direct_lock_result(object: &Object) -> bool {
+        let Some(_guard) = object.direct_upload_lock() else {
+            return false;
+        };
+        object.direct_upload_eligible()
+    }
+
+    #[test]
     fn uploaded_object_access_tracks_its_first_exit_conservatively() {
         for (i, (reason, expected)) in [
             (Leave::ReadLock, Access::GpuWriteCpuRead),
