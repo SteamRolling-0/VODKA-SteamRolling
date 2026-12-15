@@ -469,7 +469,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
             .iter()
             .map(|&(p, b)| {
                 if p == Pool::Streamed {
-                    format!("{} {} (kept mip textures {})", p.name(), mb(b), mb(kept))
+                    format!("{} [{}] {} (kept mip textures {})", p.name(), p.access().name(), mb(b), mb(kept))
                 } else {
                     format!("{} [{}] {}", p.name(), p.access().name(), mb(b))
                 }
@@ -536,7 +536,6 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
         tracing::debug!("{msg}");
     }
 }
-
 
 #[cfg(test)]
 mod access_tests {
