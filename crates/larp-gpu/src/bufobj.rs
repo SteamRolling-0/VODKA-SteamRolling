@@ -255,12 +255,16 @@ impl Object {
     /// once per reason and creation chain, and the staged views over it are
     /// made again at their next use (`crate::descriptor::stage`), whose
     /// lookup gives them its mirrored copy.
+    /// Records the first class-exit reason while excluding a direct mapped
+    /// write. Kept separate from descriptor invalidation so state tests do
+    /// not need to mutate the global view journal.
+    fn mark_left(&self, why: Leave) -> bool {
+        let _direct = self.direct_access.lock().unwrap_or_else(|e| e.into_inner());
+        self.left.compare_exchange(0, why as u8, Relaxed, Relaxed).is_ok()
+    }
+
     pub(crate) fn leave(&self, why: Leave) {
-        let changed = {
-            let _direct = self.direct_access.lock().unwrap_or_else(|e| e.into_inner());
-            self.left.compare_exchange(0, why as u8, Relaxed, Relaxed).is_ok()
-        };
-        if !changed {
+        if !self.mark_left(why) {
             return;
         }
         add(LEFT + why as usize - 1, 1);
@@ -1170,7 +1174,7 @@ mod access_tests {
         assert!(object.direct_access.try_lock().is_err());
 
         drop(guard);
-        object.leave(Leave::ShaderWrites);
+        assert!(object.mark_left(Leave::ShaderWrites));
         assert!(!object.direct_upload_eligible());
     }
 
@@ -1191,13 +1195,13 @@ mod access_tests {
 
             // Exercise the real first-exit transition. Once mirrored, a later
             // read lock must not reclassify the original uploaded object.
-            object.leave(reason);
+            assert!(object.mark_left(reason));
             assert_eq!(object.access(), expected, "first exit: {reason:?}");
             assert!(
                 !object.direct_upload_eligible(),
                 "first exit: {reason:?} must not stay eligible for direct upload"
             );
-            object.leave(Leave::ReadLock);
+            assert!(!object.mark_left(Leave::ReadLock));
             assert_eq!(object.access(), expected, "later read after {reason:?}");
             assert!(!object.direct_upload_eligible(), "later read after {reason:?}");
         }
