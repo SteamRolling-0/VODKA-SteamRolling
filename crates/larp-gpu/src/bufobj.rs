@@ -1195,42 +1195,50 @@ mod access_tests {
         use std::sync::{Arc, Barrier};
         use std::thread;
 
-        // Start both operations together. Whichever takes the per-object
-        // mutex first must observe a coherent state: either the mapped-write
-        // guard is returned while the object is still eligible, or the class
-        // exit wins and the mapped-write path is refused.
-        for i in 0..128 {
-            let object = Object::new(0x20_000 + i * 0x1000, 0x200, 0, 0, Heap::WcHeap, false, false);
-            let start = Arc::new(Barrier::new(3));
+        // All four first-exit reasons share the same transition lock. Exercise
+        // each reason with simultaneous starts, keeping 128 races overall.
+        let reasons = [
+            (Leave::ReadLock, Access::GpuWriteCpuRead),
+            (Leave::ShaderWrites, Access::Mixed),
+            (Leave::CopyDest, Access::Mixed),
+            (Leave::LayerWrite, Access::Mixed),
+        ];
+        for (reason_index, (reason, expected)) in reasons.into_iter().enumerate() {
+            for i in 0..32 {
+                let start_address = 0x20_000 + reason_index * 0x1_00000 + i * 0x1000;
+                let object = Object::new(start_address, 0x200, 0, 0, Heap::WcHeap, false, false);
+                let start = Arc::new(Barrier::new(3));
 
-            let writer_object = Arc::clone(&object);
-            let writer_start = Arc::clone(&start);
-            let writer = thread::spawn(move || {
-                writer_start.wait();
-                object_direct_lock_result(&writer_object)
-            });
+                let writer_object = Arc::clone(&object);
+                let writer_start = Arc::clone(&start);
+                let writer = thread::spawn(move || {
+                    writer_start.wait();
+                    object_direct_lock_result(&writer_object)
+                });
 
-            let exiting_object = Arc::clone(&object);
-            let exiting_start = Arc::clone(&start);
-            let exiting = thread::spawn(move || {
-                exiting_start.wait();
-                exiting_object.mark_left_guarded(Leave::ShaderWrites)
-            });
+                let exiting_object = Arc::clone(&object);
+                let exiting_start = Arc::clone(&start);
+                let exiting = thread::spawn(move || {
+                    exiting_start.wait();
+                    exiting_object.mark_left_guarded(reason)
+                });
 
-            start.wait();
-            let writer_result = writer.join().expect("writer thread should finish");
-            assert!(exiting.join().expect("class-exit thread should finish"));
-            assert!(!object.direct_upload_eligible());
-            assert!(object.direct_upload_lock().is_none());
+                start.wait();
+                let writer_result = writer.join().expect("writer thread should finish");
+                assert!(exiting.join().expect("class-exit thread should finish"));
+                assert!(!object.direct_upload_eligible());
+                assert!(object.direct_upload_lock().is_none());
+                assert_eq!(object.access(), expected, "first exit: {reason:?}");
 
-            // Both orderings are valid: Some(true) means the writer held the
-            // guard before the exit; None means the exit won first. Some(false)
-            // would mean a stale mapped-write guard escaped the mutex.
-            assert_ne!(
-                writer_result,
-                Some(false),
-                "a mapped-write guard must never be returned for a transitioned object"
-            );
+                // Both orderings are valid: Some(true) means the writer held
+                // the guard before the exit; None means the exit won first.
+                // Some(false) would admit a stale mapped-write guard.
+                assert_ne!(
+                    writer_result,
+                    Some(false),
+                    "a mapped-write guard must never be returned for a transitioned object"
+                );
+            }
         }
     }
 
