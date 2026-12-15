@@ -74,6 +74,7 @@ Use these counters for the first controlled A/B captures. Only add instrumentati
 
 - Unit tests for every classification and policy decision.
 - Existing shadow/watch/heapfeed/object-direct tests remain green.
+- Windows CI runs the `larp-gpu` library tests with `--features diagnostics`, exercising diagnostics-gated test code as well as type-checking the optional feature.
 - No core game executable or game files modified; no files under `D:\\fox` touched.
 - No official game build or package produced during Roadmap II.
 - Performance changes require repeatable A/B measurements at 2560×1600 with DLSS Performance and Frame Generation off; report mean, 1% lows, P95/P99 frame time, transfer volume, and VRAM use. A faster mean with worse lows or latency is not an acceptable win.
