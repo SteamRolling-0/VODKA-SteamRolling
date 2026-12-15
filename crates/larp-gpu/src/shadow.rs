@@ -1923,6 +1923,15 @@ pub(crate) fn uploaded_copies() -> [u64; 2] {
     std::array::from_fn(|i| UPLOADED_LIVE[i].load(Ordering::Relaxed))
 }
 
+/// Live buffer-object copies made in CPU-mapped D3D12 GPU_UPLOAD memory,
+/// and their 64 KiB-rounded allocation size. Kept apart from device-local
+/// uploaded copies so direct-mode A/B runs can show the actual allocation mix.
+static UPLOADED_DIRECT_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn uploaded_direct_copies() -> [u64; 2] {
+    std::array::from_fn(|i| UPLOADED_DIRECT_LIVE[i].load(Ordering::Relaxed))
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         // Never counted (`Shadow::pieces`).
@@ -1938,6 +1947,10 @@ impl Drop for Shadow {
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
             UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            if self.object_direct.is_some() {
+                UPLOADED_DIRECT_LIVE[0].fetch_sub(1, Ordering::Relaxed);
+                UPLOADED_DIRECT_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            }
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
@@ -2716,6 +2729,10 @@ impl Shadow {
         shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        if shadow.object_direct.is_some() {
+            UPLOADED_DIRECT_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            UPLOADED_DIRECT_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        }
         Some(shadow)
     }
 
