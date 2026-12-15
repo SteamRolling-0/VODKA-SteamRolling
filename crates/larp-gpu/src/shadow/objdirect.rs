@@ -72,9 +72,9 @@ impl Direct {
 }
 
 /// `LARP_OBJECT_DIRECT`: since the last line, closes written in place
-/// (count, bytes), and queued instead because the marks did not allow it
-/// (count, bytes).
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// (count, bytes), queued for submission ordering (count, bytes), and queued
+/// because the object had left its uploaded class (count, bytes).
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// An upload of `shadow` was queued (under `OWNED_SENDS`): pending until a
 /// take.
@@ -116,8 +116,8 @@ pub(super) fn begin(shadow: &Arc<Shadow>, why: crate::bufobj::Sent) -> Option<Wr
     // have drained; once it has left, use the queued path instead.
     let Some(eligible) = object.direct_upload_lock() else {
         if matches!(why, crate::bufobj::Sent::Close) {
-            COUNTS[2].fetch_add(1, Relaxed);
-            COUNTS[3].fetch_add(shadow.len, Relaxed);
+            COUNTS[4].fetch_add(1, Relaxed);
+            COUNTS[5].fetch_add(shadow.len, Relaxed);
         }
         return None;
     };
@@ -234,15 +234,18 @@ pub(crate) fn line(frames: f64) {
     }
     #[cfg(feature = "diagnostics")]
     check::line();
-    let c: [u64; 4] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
-    let all = c[0] + c[2];
+    let c: [u64; 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+    let all = c[0] + c[2] + c[4];
     tracing::info!(
-        "buffer objects written in place at their closes (LARP_OBJECT_DIRECT=1) per frame: {:.1} ({:.2} MB); queued \
-         instead, an upload pending or a submission in flight saw it {:.1} ({:.2} MB); {:.1} % in place",
+        "buffer objects written in place at their closes (LARP_OBJECT_DIRECT=1) per frame: {:.1} ({:.2} MB); queued \\
+         for submission ordering (an upload pending, a submission in flight or a cut not handed off): {:.1} ({:.2} MB); \\
+         queued because the object had left its uploaded class: {:.1} ({:.2} MB); {:.1} % in place",
         c[0] as f64 / frames,
         c[1] as f64 / 1e6 / frames,
         c[2] as f64 / frames,
         c[3] as f64 / 1e6 / frames,
+        c[4] as f64 / frames,
+        c[5] as f64 / 1e6 / frames,
         if all == 0 { 0.0 } else { 100.0 * c[0] as f64 / all as f64 },
     );
 }
