@@ -50,6 +50,9 @@ try {
         # The regular runtime tests use default features; keep the diagnostics-only
         # reporting paths type-checked as well without running a second test suite.
         Invoke-Check $cargo @('check', '--locked', '-p', 'larp-gpu', '--features', 'diagnostics')
+        # Roadmap II changes optional diagnostics paths; execute their unit tests too,
+        # rather than only type-checking the feature-enabled library.
+        Invoke-Check $cargo @('test', '--locked', '--lib', '-p', 'larp-gpu', '--features', 'diagnostics')
         Invoke-Check $cargo @('test', '--locked', '-p', 'larp')
 
         # The CLI build normally populates target/shader-replace. Skip only
