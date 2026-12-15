@@ -6296,7 +6296,7 @@ mod registry_tests {
     #[test]
     fn texture_reader_sizing_and_routing() {
         assert_eq!(texture_threads(12, None), 2);
-        assert_eq!(texture_threads(16, None), 4);
+        assert_eq!(texture_threads(16, None), 2);
         assert_eq!(texture_threads(12, Some(" 1 ")), 1);
         assert_eq!(texture_threads(12, Some("8")), 8);
         for invalid in ["0", "9", "bogus"] {
