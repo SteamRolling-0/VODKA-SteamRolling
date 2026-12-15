@@ -977,7 +977,8 @@ pub(crate) fn report(frames: f64) {
         let mut v = (0u64, 0u64, 0u64, 0u64, 0u64);
         let mut access = [[0u64; 2]; 3];
         for object in map.values() {
-            if object.in_class() {
+            let data_access = object.access();
+            if data_access == crate::hostmem::Access::CpuWriteGpuRead {
                 v.0 += 1;
                 v.1 += object.len as u64;
                 v.4 += u64::from(object.used.load(Relaxed));
@@ -985,7 +986,7 @@ pub(crate) fn report(frames: f64) {
                 v.2 += 1;
                 v.3 += object.len as u64;
             }
-            let class = match object.access() {
+            let class = match data_access {
                 crate::hostmem::Access::CpuWriteGpuRead => 0,
                 crate::hostmem::Access::GpuWriteCpuRead => 1,
                 crate::hostmem::Access::GpuReadMostly | crate::hostmem::Access::Mixed => 2,
