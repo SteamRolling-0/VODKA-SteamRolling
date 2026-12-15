@@ -17297,6 +17297,10 @@ impl Host {
                 data.cast(),
             )),
             Ok(()) => {
+                if let Some(buffer) = buffer.as_ref() {
+                    // SAFETY: Map succeeded; balance it before releasing the unusable resource.
+                    unsafe { buffer.Unmap(0, None) };
+                }
                 tracing::warn!(size, "host buffers: a buffer in card memory returned a null CPU mapping");
                 None
             }
