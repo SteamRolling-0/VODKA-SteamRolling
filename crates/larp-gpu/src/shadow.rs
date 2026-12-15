@@ -2572,7 +2572,7 @@ impl Shadow {
         // copy queue.
         let mapped = if crate::heapfeed::direct_wanted()
             && host.card_mapped_supported()
-            && crate::cardmem::may_place(size)
+            && crate::cardmem::may_map_gpu_upload(size)
         {
             host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size)
         } else {
@@ -2721,7 +2721,7 @@ impl Shadow {
             // back. A first class-exit must not race a stale eligibility
             // sample and leave an obsolete mapped allocation behind.
             object.direct_upload_lock().and_then(|_eligibility| {
-                if host.card_mapped_supported() && crate::cardmem::may_place(size) {
+                if host.card_mapped_supported() && crate::cardmem::may_map_gpu_upload(size) {
                     // GPU_UPLOAD is counted as card memory. Keep this opt-in
                     // path behind the same sampled budget reserve as mapped windows.
                     host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
