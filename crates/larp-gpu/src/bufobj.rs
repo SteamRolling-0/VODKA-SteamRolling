@@ -1146,29 +1146,32 @@ pub(crate) fn report(frames: f64) {
 mod access_tests {
     use super::{Heap, Leave, Object};
     use crate::hostmem::Access;
-    use std::sync::atomic::Ordering::Relaxed;
 
     #[test]
-    fn uploaded_object_access_tracks_its_lifecycle_conservatively() {
-        let object = Object::new(0x1000, 0x200, 0, 0, Heap::WcHeap, false, false);
-        assert_eq!(object.access(), Access::CpuWriteGpuRead);
-
-        // Exercise each lifecycle state directly so the test does not mutate
-        // descriptor registries or require a live D3D12 device.
-        assert!(object.access().permits_gpu_upload_heap());
-
-        for (reason, expected) in [
+    fn uploaded_object_access_tracks_its_first_exit_conservatively() {
+        for (i, (reason, expected)) in [
             (Leave::ReadLock, Access::GpuWriteCpuRead),
             (Leave::ShaderWrites, Access::Mixed),
             (Leave::CopyDest, Access::Mixed),
             (Leave::LayerWrite, Access::Mixed),
-        ] {
-            object.left.store(reason as u8, Relaxed);
-            assert_eq!(object.access(), expected, "{reason:?}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let object = Object::new(0x1000 + i * 0x1000, 0x200, 0, 0, Heap::WcHeap, false, false);
+            assert_eq!(object.access(), Access::CpuWriteGpuRead);
+            assert!(object.access().permits_gpu_upload_heap());
+
+            // Exercise the real first-exit transition. Once mirrored, a later
+            // read lock must not reclassify the original uploaded object.
+            object.leave(reason);
+            assert_eq!(object.access(), expected, "first exit: {reason:?}");
             assert!(
                 !object.access().permits_gpu_upload_heap(),
-                "{reason:?} must not stay eligible for a direct CPU upload"
+                "first exit: {reason:?} must not stay eligible for direct upload"
             );
+            object.leave(Leave::ReadLock);
+            assert_eq!(object.access(), expected, "later read after {reason:?}");
         }
     }
 }
