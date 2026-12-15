@@ -33,6 +33,18 @@ The first implementation step adds conservative access-pattern labels to the exi
 
 The audit deliberately leaves mixed families on their existing paths. Their synchronization and alias rules already carry finer-grained truth than a single allocation-wide access label. A mapped GPU_UPLOAD allocation also has a process-wide side effect: VODKA's host code documents that vkd3d-proton may place subsequent ordinary UPLOAD heaps in system memory after the first GPU_UPLOAD heap is made, moving scratch and draw-constant traffic off the card's ReBAR path. This is another reason both direct modes remain opt-in and must be measured in isolation.
 
+## Existing profiling surfaces
+
+Roadmap II does not need a second dirty-page or copy telemetry subsystem. The current diagnostics already expose the measurements needed to decide whether further work is justified:
+
+- `copystat::log`: per-frame submissions, title copies and bytes, refreshes and bytes, skipped pages/bytes, range runs, queries, memory moves, write-watch calls/time, checked versus unchanged bytes, unmapped fallbacks, and guard faults.
+- The same report breaks down GPU-write compare/merge scan time and differing ranges, whole-copy work for memory that is not write-watched, slow refresh ranges, and card wait duration.
+- `watch.rs` tracks slow write-watch askings (count, accumulated time, and longest call) and the kernel-page journal/sub-page state.
+- `shadow/cold_skip.rs` already provides the 2 MiB chunk freshness marks and the `LARP_COLD_SKIP` modes; `LARP_DIRTY_4K` controls the existing 4 KiB sub-page masks.
+- The object-direct and fed-heap paths report in-place versus queued writes and bytes. Host diagnostics expose mapped-window and card-side scratch allocation counts/bytes, including scratch chunks left in GPU_UPLOAD/ReBAR memory.
+
+Use these counters for the first controlled A/B captures. Only add instrumentation when an important decision variable is not represented; only change dirty-range, descriptor, or submission behavior after the traces identify a measurable bottleneck.
+
 ## Design rules
 
 1. Keep one source of truth for title-memory writes, aliases, and GPU-write flights; do not create a parallel dirty tracker.
