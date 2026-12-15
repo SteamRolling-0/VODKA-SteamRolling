@@ -2570,9 +2570,14 @@ impl Shadow {
         // maps, announcements written in place (`crate::heapfeed`); else, or
         // where that cannot be had, the card's own memory fed through the
         // copy queue.
-        let mapped = crate::heapfeed::direct_wanted()
-            .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size))
-            .flatten();
+        let mapped = if crate::heapfeed::direct_wanted()
+            && host.card_mapped_supported()
+            && crate::cardmem::may_place(size)
+        {
+            host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size)
+        } else {
+            None
+        };
         let (buffer, heap, mapped) = match mapped {
             Some((buffer, heap, data)) => (buffer, heap, data as usize),
             None => {
@@ -2709,13 +2714,15 @@ impl Shadow {
         // `LARP_OBJECT_DIRECT=1` (opt-in, default off): in card memory the CPU
         // maps, written in place at first use and closes ([`objdirect`]); else, or where it
         // cannot be made, as before.
+        let host = host()?;
         let direct = if crate::bufobj::direct_wanted()
             && object.access().permits_gpu_upload_heap()
+            && host.card_mapped_supported()
             && crate::cardmem::may_place(size)
         {
             // GPU_UPLOAD is counted as card memory. Keep this opt-in path
             // behind the same sampled budget reserve as mapped windows.
-            host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true).filter(|(_, map)| !map.is_null())
+            host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true).filter(|(_, map)| !map.is_null())
         } else {
             None
         };
@@ -2723,7 +2730,7 @@ impl Shadow {
             Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
             None => match crate::ownedslab::shadow_buffer(size, false) {
                 Some((buffer, placed)) => (buffer, None, Some(placed)),
-                None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
+                None => (host.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
             },
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
