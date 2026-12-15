@@ -1928,6 +1928,7 @@ pub(crate) fn uploaded_copies() -> [u64; 2] {
 /// uploaded copies so direct-mode A/B runs can show the actual allocation mix.
 static UPLOADED_DIRECT_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn uploaded_direct_copies() -> [u64; 2] {
     std::array::from_fn(|i| UPLOADED_DIRECT_LIVE[i].load(Ordering::Relaxed))
 }
