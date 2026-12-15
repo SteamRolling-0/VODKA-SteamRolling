@@ -224,11 +224,7 @@ impl Object {
     pub(crate) fn access(&self) -> crate::hostmem::Access {
         match self.left.load(Relaxed) {
             0 => crate::hostmem::Access::CpuWriteGpuRead,
-            reason
-                if reason == Leave::ReadLock as u8 || reason == Leave::ShaderWrites as u8 =>
-            {
-                crate::hostmem::Access::GpuWriteCpuRead
-            }
+            reason if reason == Leave::ReadLock as u8 => crate::hostmem::Access::GpuWriteCpuRead,
             _ => crate::hostmem::Access::Mixed,
         }
     }
@@ -1160,7 +1156,7 @@ mod access_tests {
 
         for (reason, expected) in [
             (Leave::ReadLock, Access::GpuWriteCpuRead),
-            (Leave::ShaderWrites, Access::GpuWriteCpuRead),
+            (Leave::ShaderWrites, Access::Mixed),
             (Leave::CopyDest, Access::Mixed),
             (Leave::LayerWrite, Access::Mixed),
         ] {
