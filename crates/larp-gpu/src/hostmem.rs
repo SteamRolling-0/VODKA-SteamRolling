@@ -169,6 +169,12 @@ impl Access {
             Self::Mixed => "mixed",
         }
     }
+
+    /// Direct mapped uploads are only a valid candidate for resources whose
+    /// current data flow is CPU-produced and GPU-consumed.
+    pub(crate) fn permits_direct_upload(self) -> bool {
+        matches!(self, Self::CpuWriteGpuRead)
+    }
 }
 
 impl Pool {
