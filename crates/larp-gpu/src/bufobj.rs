@@ -232,7 +232,9 @@ impl Object {
     /// Direct GPU_UPLOAD is eligible only while this object is still in the
     /// uploaded class. A mapped shadow can outlive the class transition.
     pub(crate) fn direct_upload_eligible(&self) -> bool {
-        self.in_class() && self.access().permits_gpu_upload_heap()
+        // One atomic observation is the eligibility decision. A later class
+        // exit invalidates subsequent direct-write decisions at their own gate.
+        self.left.load(Relaxed) == 0
     }
 
     /// Whether a write lock on it is open now.
