@@ -221,6 +221,7 @@ impl Object {
     /// Access inferred from the first transition out of the uploaded-object
     /// class. A first read lock proves GPU-produced data is consumed by the
     /// CPU; other first exit reasons remain mixed. The class exit is sticky.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) fn access(&self) -> crate::hostmem::Access {
         match self.left.load(Relaxed) {
             0 => crate::hostmem::Access::CpuWriteGpuRead,
