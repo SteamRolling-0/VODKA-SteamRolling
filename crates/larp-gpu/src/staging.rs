@@ -110,23 +110,25 @@ impl<B> Staging<B> {
     /// fills, prefer the tightest unused tail over restarting a free arena.
     /// A waiting or in-flight prefix is never rewound, even for an exact fit.
     fn next_arena(&mut self, piece: u64, finished: u64, tails: bool) -> Option<usize> {
-        if tails
-            && let Some((i, _)) = self
-                .arenas
-                .iter()
-                .enumerate()
-                .filter_map(|(i, slot)| {
-                    let a = slot.as_ref()?;
-                    (!a.usage.reusable(finished) && a.used + piece <= ARENA).then_some((i, a.used))
-                })
-                .max_by_key(|&(_, used)| used)
-        {
+        // Remember the first reusable arena during the tail search.
+        // A miss should not scan the whole table twice under the upload lock.
+        let mut free = None;
+        let mut best = None;
+        for (i, slot) in self.arenas.iter().enumerate() {
+            let Some(a) = slot else { continue };
+            if a.usage.reusable(finished) {
+                free.get_or_insert(i);
+                if !tails {
+                    break;
+                }
+            } else if tails && a.used + piece <= ARENA && best.is_none_or(|(_, used)| a.used >= used) {
+                best = Some((i, a.used));
+            }
+        }
+        if let Some((i, _)) = best {
             return Some(i);
         }
-        let i = self
-            .arenas
-            .iter()
-            .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)))?;
+        let i = free?;
         self.arenas[i].as_mut().unwrap().used = 0;
         Some(i)
     }
