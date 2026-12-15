@@ -251,18 +251,18 @@ impl Object {
         self.open.load(Relaxed) > 0
     }
 
-    /// It leaves the class for `why` (the first reason only): counted, said
-    /// once per reason and creation chain, and the staged views over it are
-    /// made again at their next use (`crate::descriptor::stage`), whose
-    /// lookup gives them its mirrored copy.
-    /// Records the first class-exit reason while excluding a direct mapped
-    /// write. Kept separate from descriptor invalidation so state tests do
-    /// not need to mutate the global view journal.
+    // Records the first class-exit reason while excluding a direct mapped
+    // write. Kept separate from descriptor invalidation so state tests do
+    // not need to mutate the global view journal.
     fn mark_left(&self, why: Leave) -> bool {
         let _direct = self.direct_access.lock().unwrap_or_else(|e| e.into_inner());
         self.left.compare_exchange(0, why as u8, Relaxed, Relaxed).is_ok()
     }
 
+    /// It leaves the class for `why` (the first reason only): counted, said
+    /// once per reason and creation chain, and the staged views over it are
+    /// made again at their next use (`crate::descriptor::stage`), whose
+    /// lookup gives them its mirrored copy.
     pub(crate) fn leave(&self, why: Leave) {
         if !self.mark_left(why) {
             return;
