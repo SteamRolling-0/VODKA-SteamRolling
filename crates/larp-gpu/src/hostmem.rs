@@ -187,6 +187,7 @@ impl Pool {
             Pool::ReadBack => Access::GpuWriteCpuRead,
             Pool::Textures
             | Pool::Copies
+            | Pool::FedHeap
             | Pool::RayTracing
             | Pool::FrameGen
             | Pool::Sharpen
