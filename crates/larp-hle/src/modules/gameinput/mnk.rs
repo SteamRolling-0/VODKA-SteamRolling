@@ -32,6 +32,16 @@ use crate::vehicle::{AutoCenterMode, Seat};
 /// The settings menu (F10) takes the input: the mouse rests and the cursor
 /// is left free. Set by the poll (`menu_input`).
 pub(super) static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether a keyboard key is one of the presses still swallowed after the
+/// settings menu closes. Keep the same source mapping as settings::menu.
+pub(crate) fn closing_key(vk: u8, closing: u32) -> bool {
+    match vk {
+        0x1B => closing & crate::settings::BACK != 0,
+        0x79 => closing & crate::settings::TOGGLE != 0,
+        _ => false,
+    }
+}
 /// `F5` toggles Force On-Foot Mode live (disables vehicle/aircraft overrides).
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
 /// `F6` toggles manual cursor unlock so the player can free the mouse anytime.
