@@ -16,7 +16,7 @@ The current VODKA implementation already provides:
 - Guarded direct-write paths for the fed heap and buffer objects. Their cut/fence/epoch logic is correctness-critical; direct mode is not universally faster and remains opt-in.
 - Asynchronous residency for eligible committed read-only textures.
 
-The first implementation step adds conservative access-pattern labels to the existing memory pools and includes them in memory diagnostics. The next slice classifies uploaded buffer objects from their lifecycle: an object is CPU-write/GPU-read only while it remains in the uploaded-object class; after it leaves that class, the mirrored resource is treated as mixed. The optional direct mapped allocation now requires that resource-level classification as well as the existing device support, mapping, and submission-safety checks. This is a conservative eligibility guard, not an automatic enablement of direct mode.
+The first implementation step adds conservative access-pattern labels to the existing memory pools and includes them in memory diagnostics. The next slice classifies uploaded buffer objects from their lifecycle: an object is CPU-write/GPU-read only while it remains in the uploaded-object class; an actual CPU read lock changes it to GPU-write/CPU-read; shader writes, copy destinations, and layer writes remain mixed until CPU consumption is established. The optional direct mapped allocation now requires the CPU-write/GPU-read class as well as the existing device support, mapping, and submission-safety checks. This is a conservative eligibility guard, not an automatic enablement of direct mode.
 
 ## Design rules
 
