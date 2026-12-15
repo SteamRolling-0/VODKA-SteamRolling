@@ -67,6 +67,7 @@ Use these counters for the first controlled A/B captures. Only add instrumentati
 - [ ] Phase 5: add adaptive placement only when it can be driven by measured access/transfer behavior and bounded by the existing memory budget.
 - [ ] Phase 6: profile descriptor translation and submission overhead; optimize only measured hot paths.
 - [x] Phase 7 (CI reclamation regression): slab growth is rechecked after heap creation; a deterministic test releases the last live copies during the simulated kernel call and proves the newly created heap is rejected, accounting remains unchanged, and a retry does not create another heap.
+- [x] Phase 7 (readback reuse CI regression): the production buffer selector is covered at the exact fence-completion boundary; a buffer's last-use submission must be complete before reuse, and reuse stamps the new consuming submission.
 - [ ] Phase 7: verify fence-aware retirement, alias/remap safety, and bounded memory reclamation.
 - [ ] Phase 8: run correctness tests and CI, then compare repeatable workloads on the target machine.
 - [ ] Phase 9: check the latest upstream Skuza VODKA release, reconcile it, and complete final integration review before any official build.
