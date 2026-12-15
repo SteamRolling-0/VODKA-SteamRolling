@@ -2079,9 +2079,7 @@ pub(crate) fn let_go_idle() {
                 && crate::host::references(&s.buffer) == 1
                 // An off-grid descriptor can keep just an alias alive.
                 && s.lines.as_ref().is_none_or(|lines| {
-                    lines.made.try_lock().is_ok_and(|made| {
-                        aliases_unreferenced(&made, crate::host::references)
-                    })
+                    aliases_reclaimable(&lines.made, crate::host::references)
                 })
         },
         retire_idle,
@@ -2094,6 +2092,12 @@ fn aliases_unreferenced<T>(
     mut references: impl FnMut(&T) -> u32,
 ) -> bool {
     aliases.iter().all(|(_, alias)| references(alias) == 1)
+}
+fn aliases_reclaimable<T>(
+    aliases: &Mutex<Vec<(u64, T)>>,
+    references: impl FnMut(&T) -> u32,
+) -> bool {
+    aliases.try_lock().is_ok_and(|made| aliases_unreferenced(&made, references))
 }
 
 // Adapted from ExzoTikStyle's LarpCity #6291, based on ZerefDragnee1l's #3987.
@@ -6365,17 +6369,23 @@ mod idle_sweep_tests {
     }
 
     #[test]
-    fn an_external_alias_reference_prevents_window_retirement() {
-        let aliases = vec![(1, Arc::new(10u8)), (2, Arc::new(20u8))];
-        assert!(super::aliases_unreferenced(&aliases, |alias| Arc::strong_count(alias) as u32));
+    fn external_alias_references_and_busy_alias_lock_prevent_window_retirement() {
+        let aliases = Mutex::new(vec![(1, Arc::new(10u8)), (2, Arc::new(20u8))]);
+        let references = |alias: &Arc<u8>| Arc::strong_count(alias) as u32;
+        assert!(super::aliases_reclaimable(&aliases, references));
+
+        // Alias creation holds this same mutex. A sweep must fail closed rather
+        // than retire the window while an off-grid alias may be getting added.
+        let creation = aliases.lock().unwrap();
+        assert!(!super::aliases_reclaimable(&aliases, references));
+        drop(creation);
 
         // A descriptor slot or an in-flight list can keep an off-grid alias
         // alive independently of the parent window's main buffer.
-        let descriptor_hold = aliases[1].1.clone();
-        assert!(!super::aliases_unreferenced(&aliases, |alias| Arc::strong_count(alias) as u32));
-
+        let descriptor_hold = aliases.lock().unwrap()[1].1.clone();
+        assert!(!super::aliases_reclaimable(&aliases, references));
         drop(descriptor_hold);
-        assert!(super::aliases_unreferenced(&aliases, |alias| Arc::strong_count(alias) as u32));
+        assert!(super::aliases_reclaimable(&aliases, references));
     }
 
     #[test]

@@ -368,6 +368,33 @@ mod tests {
     }
 
     #[test]
+    fn arena_reuse_waits_for_every_piece_and_the_highest_submission() {
+        let mut staging = Staging {
+            arenas: vec![arena(1, 0, 1, 12), arena(2, 0, 0, 14)],
+            current: Some(0),
+            name: "test upload",
+            made: |_, _| {},
+        };
+
+        // Arena 0 still has an untaken piece; arena 1 has no waiting pieces
+        // but its last consuming submission has not completed yet.
+        assert_eq!(staging.next_arena(16, 13, false), None);
+        assert_eq!(staging.next_arena(16, 14, false), Some(1));
+
+        // Use that spare and mark both arenas as consumed by submission 15.
+        staging.arenas[1].as_mut().unwrap().append(ARENA);
+        staging.taken(Some(0), 15);
+        staging.taken(Some(1), 15);
+
+        // Neither arena may be rewound one fence value early.
+        assert_eq!(staging.next_arena(16, 14, false), None);
+        // Completion is inclusive: once 15 has finished, the first eligible
+        // arena may be reset and reused.
+        assert_eq!(staging.next_arena(16, 15, false), Some(0));
+        assert_eq!(staging.arenas[0].as_ref().unwrap().used, 0);
+    }
+
+    #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {
         let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
         assert!(!usage.expired(12, 0));

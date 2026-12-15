@@ -1107,6 +1107,11 @@ pub(crate) fn retire<T: 'static>(object: T) {
     }
 }
 
+/// Split retirements at the inclusive fence-completion boundary.
+fn split_finished<T>(retired: Vec<(u64, T)>, finished: u64) -> (Vec<(u64, T)>, Vec<(u64, T)>) {
+    retired.into_iter().partition(|(at, _)| *at <= finished)
+}
+
 /// Drops what waited for submissions up to `finished`.
 fn bury(finished: u64) {
     sweepfree::bury(finished);
@@ -1115,9 +1120,7 @@ fn bury(finished: u64) {
         if retired.is_empty() {
             return;
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, _)| *at <= finished);
+        let (done, keep) = split_finished(std::mem::take(&mut *retired), finished);
         *retired = keep;
         done
     };
@@ -18989,6 +18992,16 @@ mod target_views_and_card_before_tests {
             assert_eq!(queued.len(), if worker_started { 4 } else { 0 });
             assert_eq!(epoch.load(Ordering::Acquire), 2);
         }
+    }
+
+    #[test]
+    fn retirement_batches_release_at_the_inclusive_fence_boundary() {
+        let (ready, pending) = super::split_finished(
+            vec![(12, "later"), (10, "boundary"), (8, "complete"), (11, "future")],
+            10,
+        );
+        assert_eq!(ready, [(10, "boundary"), (8, "complete")]);
+        assert_eq!(pending, [(12, "later"), (11, "future")]);
     }
 
     #[test]

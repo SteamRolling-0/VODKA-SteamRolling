@@ -84,6 +84,12 @@ pub(super) fn sweep() {
     HAS_PENDING.store(true, Release);
 }
 
+/// Remove only FIFO batches whose inclusive retirement tag has completed.
+fn take_due(pending: &mut VecDeque<Deferred>, finished: u64) -> Vec<Deferred> {
+    let count = pending.iter().take_while(|batch| batch.tag <= finished).count();
+    pending.drain(..count).collect()
+}
+
 /// Take fence-complete batches under the lock and release them outside it.
 pub(super) fn bury(finished: u64) {
     if !HAS_PENDING.load(Acquire) {
@@ -91,11 +97,7 @@ pub(super) fn bury(finished: u64) {
     }
     let due = {
         let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        let count = pending
-            .iter()
-            .take_while(|batch| batch.tag <= finished)
-            .count();
-        let due: Vec<_> = pending.drain(..count).collect();
+        let due = take_due(&mut pending, finished);
         HAS_PENDING.store(!pending.is_empty(), Release);
         due
     };
@@ -119,6 +121,26 @@ mod idle_sweep_tests {
             drop(captured);
             assert!(weak.iter().all(|w| w.strong_count() == 0));
         });
+    }
+
+    #[test]
+    fn deferred_batches_wait_for_their_inclusive_fence_tag() {
+        let mut pending = VecDeque::from([
+            Deferred { tag: 18, objects: Vec::new() },
+            Deferred { tag: 22, objects: Vec::new() },
+            Deferred { tag: 29, objects: Vec::new() },
+        ]);
+
+        assert!(take_due(&mut pending, 17).is_empty());
+        let first = take_due(&mut pending, 18);
+        assert_eq!(first.iter().map(|batch| batch.tag).collect::<Vec<_>>(), [18]);
+        assert_eq!(pending.iter().map(|batch| batch.tag).collect::<Vec<_>>(), [22, 29]);
+
+        let second = take_due(&mut pending, 28);
+        assert_eq!(second.iter().map(|batch| batch.tag).collect::<Vec<_>>(), [22]);
+        assert_eq!(pending.iter().map(|batch| batch.tag).collect::<Vec<_>>(), [29]);
+        assert_eq!(take_due(&mut pending, 29).iter().map(|batch| batch.tag).collect::<Vec<_>>(), [29]);
+        assert!(pending.is_empty());
     }
 
     #[test]
