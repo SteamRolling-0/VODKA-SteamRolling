@@ -185,7 +185,7 @@ fn element_grid_alias(
     element: u64,
 ) -> Option<(u64, u64, u64)> {
     const LINE: u64 = 1 << 16;
-    if element == 0 || offset >= bytes {
+    if element == 0 || offset >= bytes || element > bytes - offset {
         return None;
     }
     let at_in_heap = base.checked_add(offset)?;
@@ -7047,7 +7047,7 @@ mod taken_memory_tests {
         const LINE: u64 = 1 << 16;
         const SIZE: u64 = 4 << 20;
         assert_eq!(LINE % 12, 4);
-        for offset in (0..SIZE).step_by(4) {
+        for offset in (0..=SIZE - 12).step_by(4) {
             if offset % 12 == 0 {
                 continue;
             }
@@ -7059,6 +7059,8 @@ mod taken_memory_tests {
             assert!(from <= super::ELEMENT_GRID_PREFIX + offset);
             assert!(at + 12 <= width);
         }
+        assert!(super::element_grid_alias(super::ELEMENT_GRID_PREFIX, SIZE, SIZE - 8, 12).is_none());
+        assert!(super::element_grid_alias(super::ELEMENT_GRID_PREFIX, SIZE, SIZE - 4, 12).is_none());
     }
 }
 
