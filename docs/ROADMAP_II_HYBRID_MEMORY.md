@@ -31,7 +31,7 @@ The first implementation step adds conservative access-pattern labels to the exi
 
 - [x] Phase 1: audit memory placement, staging, dirty tracking, shadow merge, direct-write paths, and budget management.
 - [x] Phase 2 (initial slice): classify existing pools by dominant access pattern and expose the classification in memory diagnostics.
-- [x] Phase 2 (resource-level, first class): buffer objects are CPU-write/GPU-read while they remain in the uploaded-object class; after a read lock, shader write, copy destination, or layer write moves them out, later mirrored uses are conservatively classified as mixed. The opt-in direct mapped path now checks this live resource classification before allocation.
+- [x] Phase 2 (resource-level, first class): buffer objects are CPU-write/GPU-read while they remain in the uploaded-object class. A read lock or shader write changes their classification to GPU-write/CPU-read; copy destinations and layer writes remain mixed because their later read direction is not guaranteed. The opt-in direct mapped path permits only CPU-write/GPU-read resources.
 - [ ] Phase 2 (resource-level): classify the remaining shadow-copy, fed-heap, readback, and scratch resource families at their allocation and use sites.
 - [ ] Phase 3: evaluate direct GPU-visible memory per eligible resource class; retain the queued-copy fallback.
 - [ ] Phase 4: improve dirty-range precision only where profiling shows work remains after existing journals, sub-page masks, and clean-span skips.
