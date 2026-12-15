@@ -17289,13 +17289,17 @@ impl Host {
                 })
         };
         match made {
-            Ok(()) => Some((
+            Ok(()) if !data.is_null() => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
                     note_buffer("mapped in the card's memory", b, size);
                 })?,
                 data.cast(),
             )),
+            Ok(()) => {
+                tracing::warn!(size, "host buffers: a buffer in card memory returned a null CPU mapping");
+                None
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "host buffers: no buffer in the card's memory that the CPU maps");
                 None
