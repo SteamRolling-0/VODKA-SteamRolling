@@ -19305,9 +19305,10 @@ mod lazy_touch_and_submit_tests {
         ];
         let mut fast: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         let mut by_key: FastMap<usize, usize> = FastMap::default();
+        let mut seen: FastSet<(usize, usize, usize)> = FastSet::default();
         let mut linear: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         for &(key, range) in &fixed {
-            push_declared_range(&mut fast, &mut by_key, key, || key, range);
+            push_declared_range(&mut fast, &mut by_key, &mut seen, key, || key, range);
             linear_push_declared(&mut linear, key, range);
         }
         assert_eq!(fast, linear);
@@ -19321,13 +19322,14 @@ mod lazy_touch_and_submit_tests {
         };
         let mut fast_fuzz: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         let mut by_key_fuzz: FastMap<usize, usize> = FastMap::default();
+        let mut seen_fuzz: FastSet<(usize, usize, usize)> = FastSet::default();
         let mut linear_fuzz: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         for _ in 0..300 {
             let key = 0x1000 + (next() % 17) * 8;
             let addr = (next() % 12) * 64;
             let len = ((next() % 4) + 1) * 64;
             let range = (addr, addr + len);
-            push_declared_range(&mut fast_fuzz, &mut by_key_fuzz, key, || key, range);
+            push_declared_range(&mut fast_fuzz, &mut by_key_fuzz, &mut seen_fuzz, key, || key, range);
             linear_push_declared(&mut linear_fuzz, key, range);
         }
         assert_eq!(fast_fuzz, linear_fuzz);
