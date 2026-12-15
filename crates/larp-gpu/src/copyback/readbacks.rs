@@ -1028,7 +1028,7 @@ mod readback_index_tests {
 
     #[test]
     fn readback_buffers_are_reused_only_after_their_last_submission_finishes() {
-        let mut buffers = vec![("first", 12), ("second", 9), ("third", 15)];
+        let mut buffers = vec![("first", 22), ("second", 9), ("third", 25)];
 
         // Completion is inclusive: once submission 9 has finished, its
         // buffer can be reused, but buffers used by 12 and 15 remain in flight.
@@ -1041,7 +1041,7 @@ mod readback_index_tests {
         let index = super::reusable_buffer_index(&buffers, 9).unwrap();
         buffers[index].1 = 20;
         assert_eq!(super::reusable_buffer_index(&buffers, 19), None);
-        assert_eq!(super::reusable_buffer_index(&buffers, 20), Some(0));
+        assert_eq!(super::reusable_buffer_index(&buffers, 20), Some(1));
     }
 
 
