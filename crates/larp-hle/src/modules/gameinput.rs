@@ -598,7 +598,6 @@ fn menu_input(
     if chord && closing & crate::settings::TOGGLE != 0 {
         pad.buttons &= !(VIEW | MENU);
     }
-    mnk::CLOSING_INPUTS.store(closing, Ordering::Release);
     mnk::MENU_OPEN.store(taken, Ordering::Release);
     mnk::update_pad_cursor(pad.pressed(), !raw_vks.is_empty());
     let holding = larp_gpu::pipeline::holding_input();
