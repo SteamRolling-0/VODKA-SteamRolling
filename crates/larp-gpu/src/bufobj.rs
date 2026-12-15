@@ -234,7 +234,10 @@ impl Object {
     pub(crate) fn direct_upload_eligible(&self) -> bool {
         // One atomic observation is the eligibility decision. A later class
         // exit invalidates subsequent direct-write decisions at their own gate.
-        self.left.load(Relaxed) == 0
+        match self.left.load(Relaxed) {
+            0 => crate::hostmem::Access::CpuWriteGpuRead.permits_gpu_upload_heap(),
+            _ => false,
+        }
     }
 
     /// Whether a write lock on it is open now.
