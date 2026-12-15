@@ -425,6 +425,44 @@ mod tests {
     }
 
     #[test]
+    fn growth_budget_is_rechecked_after_heap_creation() {
+        const MIB: u64 = 1 << 20;
+
+        // At the first check, one more 16 MiB heap is exactly within the
+        // 2x-live-bytes plus 64 MiB slack bound:
+        // 112 + 16 == 2 * (31 + 1) + 64.
+        let c = Box::leak(Box::new(Counts {
+            live: AtomicU64::new(31 * MIB),
+            kept: AtomicU64::new(112 * MIB),
+        }));
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+            making: false,
+        });
+        let ready = Condvar::new();
+
+        let made = place_outside_lock(ALIGN, &slabs, &ready, || {
+            // Model the last live copies being released while CreateHeap is
+            // outside the slab lock. The second budget check must see this.
+            c.live.store(0, Relaxed);
+            Some(99)
+        });
+        assert!(made.is_none(), "the now-stranded heap must not be installed");
+        assert_eq!(c.live.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), 112 * MIB, "rejected heap must not enter kept accounting");
+        assert!(!slabs.lock().unwrap_or_else(|e| e.into_inner()).making);
+
+        let called = std::sync::atomic::AtomicBool::new(false);
+        let retry = place_outside_lock(ALIGN, &slabs, &ready, || {
+            called.store(true, Relaxed);
+            Some(100)
+        });
+        assert!(retry.is_none(), "the tightened bound should continue to refuse growth");
+        assert!(!called.load(Relaxed), "a refused retry must not call the heap creator");
+    }
+
+    #[test]
     fn shared_placements_match_the_committed_buffer_mapping_and_have_their_own_budget() {
         use windows::Win32::Graphics::Direct3D12::*;
         let shared = properties(true);
