@@ -571,6 +571,14 @@ mod access_tests {
     }
 
     #[test]
+    fn only_cpu_produced_gpu_consumed_resources_allow_direct_uploads() {
+        assert!(Access::CpuWriteGpuRead.permits_direct_upload());
+        assert!(!Access::GpuReadMostly.permits_direct_upload());
+        assert!(!Access::GpuWriteCpuRead.permits_direct_upload());
+        assert!(!Access::Mixed.permits_direct_upload());
+    }
+
+    #[test]
     fn access_hints_do_not_change_heap_location_accounting() {
         use super::{Place, place_of};
         use windows::Win32::Graphics::Direct3D12::*;
