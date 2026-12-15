@@ -2716,7 +2716,7 @@ impl Shadow {
         // cannot be made, as before.
         let host = host()?;
         let direct = if crate::bufobj::direct_wanted()
-            && object.access().permits_gpu_upload_heap()
+            && object.direct_upload_eligible()
             && host.card_mapped_supported()
             && crate::cardmem::may_place(size)
         {
