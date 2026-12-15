@@ -442,7 +442,7 @@ mod tests {
         });
         let ready = Condvar::new();
 
-        let made = place_outside_lock(ALIGN, &slabs, &ready, || {
+        let made = place_outside_lock(MIB, &slabs, &ready, || {
             // Model the last live copies being released while CreateHeap is
             // outside the slab lock. The second budget check must see this.
             c.live.store(0, Relaxed);
@@ -454,7 +454,7 @@ mod tests {
         assert!(!slabs.lock().unwrap_or_else(|e| e.into_inner()).making);
 
         let called = std::sync::atomic::AtomicBool::new(false);
-        let retry = place_outside_lock(ALIGN, &slabs, &ready, || {
+        let retry = place_outside_lock(MIB, &slabs, &ready, || {
             called.store(true, Relaxed);
             Some(100)
         });
