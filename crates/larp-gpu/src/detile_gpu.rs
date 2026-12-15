@@ -1053,6 +1053,7 @@ mod tests {
                     raw,
                     raw_at: 0,
                     output,
+                    output_at,
                     output_end: output_at + output_bytes as u64,
                     _scratch: scratch,
                     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {

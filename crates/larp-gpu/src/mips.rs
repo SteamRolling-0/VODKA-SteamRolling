@@ -4243,6 +4243,16 @@ mod going_tests {
     }
 }
 
+/// Build a first-occurrence-preserving index for sparse heap ranks.
+/// Duplicate heap identifiers retain their earliest sparse position.
+fn heap_ranks(sparse: &[u64]) -> HashMap<u64, usize> {
+    let mut ranks = HashMap::with_capacity(sparse.len());
+    for (rank, &heap) in sparse.iter().enumerate() {
+        ranks.entry(heap).or_insert(rank);
+    }
+    ranks
+}
+
 #[cfg(test)]
 mod compaction_rank_tests {
     use super::heap_ranks;
