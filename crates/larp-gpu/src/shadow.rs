@@ -6367,15 +6367,15 @@ mod idle_sweep_tests {
     #[test]
     fn an_external_alias_reference_prevents_window_retirement() {
         let aliases = vec![(1, Arc::new(10u8)), (2, Arc::new(20u8))];
-        assert!(super::aliases_unreferenced(&aliases, Arc::strong_count));
+        assert!(super::aliases_unreferenced(&aliases, |alias| Arc::strong_count(alias) as u32));
 
         // A descriptor slot or an in-flight list can keep an off-grid alias
         // alive independently of the parent window's main buffer.
         let descriptor_hold = aliases[1].1.clone();
-        assert!(!super::aliases_unreferenced(&aliases, Arc::strong_count));
+        assert!(!super::aliases_unreferenced(&aliases, |alias| Arc::strong_count(alias) as u32));
 
         drop(descriptor_hold);
-        assert!(super::aliases_unreferenced(&aliases, Arc::strong_count));
+        assert!(super::aliases_unreferenced(&aliases, |alias| Arc::strong_count(alias) as u32));
     }
 
     #[test]
