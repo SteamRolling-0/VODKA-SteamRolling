@@ -159,6 +159,18 @@ pub(crate) enum Access {
     Mixed,
 }
 
+impl Access {
+    /// Short label for memory diagnostics.
+    fn name(self) -> &'static str {
+        match self {
+            Self::GpuReadMostly => "GPU-read",
+            Self::CpuWriteGpuRead => "CPU-write/GPU-read",
+            Self::GpuWriteCpuRead => "GPU-write/CPU-read",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
 impl Pool {
     /// Conservative dominant access pattern for this pool. A future
     /// allocation-aware policy may refine this hint at the resource level.
@@ -459,7 +471,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
                 if p == Pool::Streamed {
                     format!("{} {} (kept mip textures {})", p.name(), mb(b), mb(kept))
                 } else {
-                    format!("{} {}", p.name(), mb(b))
+                    format!("{} [{}] {}", p.name(), p.access().name(), mb(b))
                 }
             })
             .collect::<Vec<_>>()
