@@ -3803,6 +3803,46 @@ mod watch_tests {
     }
 
     #[test]
+    fn subpage_queries_respect_partial_pages_and_the_64mib_shard_boundary() {
+        let shard_boundary = ((0x20_0000usize >> JOURNAL_PAGE_STRIPE_SHIFT) + 1)
+            << JOURNAL_PAGE_STRIPE_SHIFT;
+        let first = shard_boundary - 2;
+        let last = shard_boundary + 3;
+        journal_clear_range(first, last);
+        assert!(dirty4k());
+
+        let pages = [
+            (first, 0x0001u16),
+            (first + 1, 0x0002),
+            (shard_boundary, 0x0004),
+            (shard_boundary + 1, 0x0008),
+            (shard_boundary + 2, 0x0010),
+        ];
+        let _ = journal_record_and_read(&pages, 91, first, last, true);
+
+        // A partial-page start still includes that page. The exact end
+        // boundary is exclusive, even when it lies on the next shard.
+        let start = first * PAGE + PAGE / 2;
+        let end = (shard_boundary + 2) * PAGE;
+        assert_eq!(
+            subpages(start, end),
+            vec![
+                (first, 91, 0, 0x0001),
+                (first + 1, 91, 0, 0x0002),
+                (shard_boundary, 91, 0, 0x0004),
+                (shard_boundary + 1, 91, 0, 0x0008),
+            ]
+        );
+        assert!(subpages(end, end).is_empty());
+        assert_eq!(
+            subpages(end, end + 1),
+            vec![(shard_boundary + 2, 91, 0, 0x0010)]
+        );
+
+        journal_clear_range(first, last);
+    }
+
+    #[test]
     fn singleton_queries_match_eager_merging_including_failures() {
         // A successful [0, 3) bridges into three batches, covering [1, 10).
         // A failure must allow a duplicate to retry. The gap at 10 needs a query.
