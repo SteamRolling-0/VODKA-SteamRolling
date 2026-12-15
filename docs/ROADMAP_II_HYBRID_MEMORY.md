@@ -1,0 +1,49 @@
+# VODKA Roadmap II — Hybrid Memory Architecture
+
+## Objective
+
+Reduce avoidable CPU↔GPU transfers and synchronization while preserving the existing title-memory, aliasing, and submission-order guarantees. The implementation is an independent adaptation of public hybrid-memory concepts; it does not copy Kelvaroq source.
+
+## Audited baseline
+
+The current VODKA implementation already provides:
+
+- Per-pool and per-location memory accounting in `hostmem.rs`, with budget and placement decisions in `cardmem.rs`.
+- Device-local DEFAULT allocations, CPU-visible GPU_UPLOAD allocations when D3D12 OPTIONS16 reports `GPUUploadHeapSupported`, PC-visible UPLOAD/READBACK allocations, and CUSTOM L0 shared allocations.
+- A card-memory budget with a target margin and conservative placement cap.
+- Per-page dirty journals, optional 4 KiB sub-page tracking, region epochs, and clean-span/chunk skipping in `watch.rs` and `shadow/cold_skip.rs`.
+- Shadow-copy refresh, GPU-write flight tracking, and merge-back that stores only GPU-changed runs.
+- Guarded direct-write paths for the fed heap and buffer objects. Their cut/fence/epoch logic is correctness-critical; direct mode is not universally faster and remains opt-in.
+- Asynchronous residency for eligible committed read-only textures.
+
+The first implementation step adds conservative access-pattern labels to the existing memory pools and includes them in memory diagnostics. This exposes the dominant data-flow class without changing placement or synchronization.
+
+## Design rules
+
+1. Keep one source of truth for title-memory writes, aliases, and GPU-write flights; do not create a parallel dirty tracker.
+2. Treat pool access labels as hints only. Allocation-specific behavior must be classified at the resource/range level before changing placement.
+3. Use GPU_UPLOAD/direct mapped memory only when the device reports support and the existing write-combining, fence, and submission-cut rules are satisfied.
+4. Preserve fallback paths for unsupported drivers, low BAR capacity, allocation failure, and memory pressure.
+5. Never read back write-combined GPU memory over PCIe merely for diagnostics.
+6. Keep card-budget accounting and reclamation conservative; never trade correctness or stability for a speculative placement win.
+
+## Implementation sequence
+
+- [x] Phase 1: audit memory placement, staging, dirty tracking, shadow merge, direct-write paths, and budget management.
+- [x] Phase 2 (initial slice): classify existing pools by dominant access pattern and expose the classification in memory diagnostics.
+- [ ] Phase 2 (resource-level): identify allocation classes and their actual CPU/GPU read/write behavior at creation and use sites.
+- [ ] Phase 3: evaluate direct GPU-visible memory per eligible resource class; retain the queued-copy fallback.
+- [ ] Phase 4: improve dirty-range precision only where profiling shows work remains after existing journals, sub-page masks, and clean-span skips.
+- [ ] Phase 5: add adaptive placement only when it can be driven by measured access/transfer behavior and bounded by the existing memory budget.
+- [ ] Phase 6: profile descriptor translation and submission overhead; optimize only measured hot paths.
+- [ ] Phase 7: verify fence-aware retirement, alias/remap safety, and bounded memory reclamation.
+- [ ] Phase 8: run correctness tests and CI, then compare repeatable workloads on the target machine.
+- [ ] Phase 9: check the latest upstream Skuza VODKA release, reconcile it, and complete final integration review before any official build.
+
+## Validation gates
+
+- Unit tests for every classification and policy decision.
+- Existing shadow/watch/heapfeed/object-direct tests remain green.
+- No core game executable or game files modified; no files under `D:\\fox` touched.
+- No official game build or package produced during Roadmap II.
+- Performance changes require repeatable A/B measurements at 2560×1600 with DLSS Performance and Frame Generation off; report mean, 1% lows, P95/P99 frame time, transfer volume, and VRAM use. A faster mean with worse lows or latency is not an acceptable win.
