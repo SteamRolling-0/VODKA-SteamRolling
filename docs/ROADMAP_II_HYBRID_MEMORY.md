@@ -31,7 +31,7 @@ The first implementation step adds conservative access-pattern labels to the exi
 | Generic shadow copies | CPU refreshes changed title-memory ranges; GPU may read and write the copies; the merge path preserves concurrent CPU writes by applying only GPU-changed runs. | Mixed at whole-resource level. Keep existing dirty journals, snapshots, and merge semantics. |
 | GPU-owned/alias copies | The copy may be GPU-read or GPU-written, while host-side placement and aliasing determine who can see the same bytes. | Mixed unless a specific resource/range has stronger evidence; do not infer direct-map eligibility from a pool label. |
 
-The audit deliberately leaves mixed families on their existing paths. Their synchronization and alias rules already carry finer-grained truth than a single allocation-wide access label.
+The audit deliberately leaves mixed families on their existing paths. Their synchronization and alias rules already carry finer-grained truth than a single allocation-wide access label. A mapped GPU_UPLOAD allocation also has a process-wide side effect: VODKA's host code documents that vkd3d-proton may place subsequent ordinary UPLOAD heaps in system memory after the first GPU_UPLOAD heap is made, moving scratch and draw-constant traffic off the card's ReBAR path. This is another reason both direct modes remain opt-in and must be measured in isolation.
 
 ## Design rules
 
@@ -71,5 +71,5 @@ The audit deliberately leaves mixed families on their existing paths. Their sync
 - Test buffer-object mapping by changing only `LARP_OBJECT_DIRECT=1`; keep heap-direct off so the two direct paths are not conflated.
 - Evaluate the fed-heap path separately by restoring object-direct off and changing only `LARP_HEAP_DIRECT=1`.
 - Keep the scene/route, graphics settings, driver, shader cache state, capture duration, and background activity the same. Use at least three runs per condition and compare the median result.
-- Capture mean FPS, 1% low, P95/P99 frame time, CPU/GPU frame time, VRAM used and budget, transfer/copy volume, direct mapped copy count/bytes, and in-place versus queued writes.
+- Capture mean FPS, 1% low, P95/P99 frame time, CPU/GPU frame time, VRAM used and budget, transfer/copy volume, direct mapped copy count/bytes, in-place versus queued writes, and the host diagnostics for ordinary UPLOAD scratch chunks kept in card/ReBAR memory. A mapped-path win must not hide regressions caused by later UPLOAD heaps moving to system memory.
 - Do not promote either direct path to a default based on one run. Reject a mean-FPS gain that worsens 1% lows, P95/P99 latency, hitching, or VRAM headroom.
