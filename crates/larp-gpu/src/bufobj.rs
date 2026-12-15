@@ -160,6 +160,8 @@ pub(crate) struct Object {
     left: AtomicU8,
     /// Serializes direct mapped writes with the transition out of this class.
     direct_access: Mutex<()>,
+    /// Cached at creation; the class-transition lock is unused in the default mode.
+    direct_enabled: bool,
     /// Write locks open on it now.
     open: AtomicU32,
     /// Lock openings, closes and uploads so far (the check's generation).
@@ -204,6 +206,7 @@ impl Object {
             heap,
             left: AtomicU8::new(0),
             direct_access: Mutex::new(()),
+            direct_enabled: direct_wanted(),
             open: AtomicU32::new(0),
             events: AtomicU64::new(0),
             by_api,
@@ -254,9 +257,19 @@ impl Object {
     // Records the first class-exit reason while excluding a direct mapped
     // write. Descriptor invalidation is performed by the caller after this
     // lock is released.
-    fn mark_left(&self, why: Leave) -> bool {
+    fn mark_left_guarded(&self, why: Leave) -> bool {
         let _direct = self.direct_access.lock().unwrap_or_else(|e| e.into_inner());
         self.left.compare_exchange(0, why as u8, Relaxed, Relaxed).is_ok()
+    }
+
+    fn mark_left(&self, why: Leave) -> bool {
+        if !self.direct_enabled {
+            return self.left.compare_exchange(0, why as u8, Relaxed, Relaxed).is_ok();
+        }
+        if self.left.load(Relaxed) != 0 {
+            return false;
+        }
+        self.mark_left_guarded(why)
     }
 
     /// It leaves the class for `why` (the first reason only): counted, said
@@ -1173,7 +1186,7 @@ mod access_tests {
         assert!(object.direct_access.try_lock().is_err());
 
         drop(guard);
-        assert!(object.mark_left(Leave::ShaderWrites));
+        assert!(object.mark_left_guarded(Leave::ShaderWrites));
         assert!(!object.direct_upload_eligible());
     }
 
