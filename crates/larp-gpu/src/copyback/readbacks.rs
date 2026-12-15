@@ -1031,7 +1031,7 @@ mod readback_index_tests {
         let mut buffers = vec![("first", 22), ("second", 9), ("third", 25)];
 
         // Completion is inclusive: once submission 9 has finished, its
-        // buffer can be reused, but buffers used by 12 and 15 remain in flight.
+        // buffer can be reused, but buffers used by 22 and 25 remain in flight.
         assert_eq!(super::reusable_buffer_index(&buffers, 8), None);
         assert_eq!(super::reusable_buffer_index(&buffers, 9), Some(1));
         assert_eq!(super::reusable_buffer_index(&buffers, 11), Some(1));
