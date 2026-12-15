@@ -252,8 +252,8 @@ impl Object {
     }
 
     // Records the first class-exit reason while excluding a direct mapped
-    // write. Kept separate from descriptor invalidation so state tests do
-    // not need to mutate the global view journal.
+    // write. Descriptor invalidation is performed by the caller after this
+    // lock is released.
     fn mark_left(&self, why: Leave) -> bool {
         let _direct = self.direct_access.lock().unwrap_or_else(|e| e.into_inner());
         self.left.compare_exchange(0, why as u8, Relaxed, Relaxed).is_ok()
@@ -1160,7 +1160,6 @@ pub(crate) fn report(frames: f64) {
         ever[UNREADABLE],
     );
 }
-
 
 #[cfg(test)]
 mod access_tests {
