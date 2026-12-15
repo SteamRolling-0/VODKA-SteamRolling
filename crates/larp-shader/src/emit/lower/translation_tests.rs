@@ -623,16 +623,16 @@ mod scalar_buffer_load_tests {
         assert_eq!(scalar_buffer_load_count(0x0B, 8, ResourceType::Srv, false), x1 + 1, "SRV x8");
         assert_eq!(scalar_buffer_load_count(0x0C, 16, ResourceType::Srv, false), x1 + 3, "SRV x16");
 
-        // CBVs use cbufferLoadLegacy. This fixture supplies a dynamic S30
-        // offset, so cbuffer_dword emits one load per requested dword. There
-        // is one fixed descriptor/setup read in the fixture; compare deltas
-        // against x1 so that unrelated setup work is not part of the assertion.
+        // CBVs use cbufferLoadLegacy, which returns a whole 16-byte row
+        // (four dwords). The fixture's S30 offset is 16-byte aligned, so
+        // consecutive dwords within a row reuse the same load; only each
+        // additional row increases the intrinsic call count.
         let cbv_x1 = scalar_buffer_load_count(0x08, 1, ResourceType::Cbv, false);
         assert!(cbv_x1 > 0, "CBV baseline must emit a constant-buffer read");
         for (op, count) in [(0x09, 2), (0x0A, 4), (0x0B, 8), (0x0C, 16)] {
             assert_eq!(
                 scalar_buffer_load_count(op, count, ResourceType::Cbv, false),
-                cbv_x1 + usize::from(count - 1),
+                cbv_x1 + usize::from((count - 1) / 4),
                 "CBV x{count}"
             );
         }
