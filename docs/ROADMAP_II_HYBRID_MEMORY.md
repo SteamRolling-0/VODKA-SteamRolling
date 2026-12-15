@@ -20,6 +20,19 @@ The fed graphics heap is mixed at the pool level: CPU announcements feed bytes t
 
 The first implementation step adds conservative access-pattern labels to the existing memory pools and includes them in memory diagnostics. The next slice classifies uploaded buffer objects from their lifecycle: an object is CPU-write/GPU-read only while it remains in the uploaded-object class; an actual CPU read lock changes it to GPU-write/CPU-read; shader writes, copy destinations, and layer writes remain mixed until CPU consumption is established. The optional direct mapped allocation now requires the CPU-write/GPU-read class as well as the existing device support, mapping, and submission-safety checks. This is a conservative eligibility guard, not an automatic enablement of direct mode.
 
+## Resource-level access map
+
+| Resource family | Observed data flow | Policy consequence |
+|---|---|---|
+| Uploaded buffer objects | CPU writes feed GPU reads while the object remains in the class. A CPU read lock proves GPU-write/CPU-read; shader writes alone do not prove CPU consumption. | Only the in-class CPU-write/GPU-read state is eligible for the opt-in GPU_UPLOAD copy. Other states are mirrored or treated as mixed. |
+| Fed graphics heap | CPU-announced ranges feed GPU reads; shader-written ranges stay in the card-side buffer and are not copied back to title memory. | Mixed at pool level. Keep the existing per-stripe pending-copy, submission-cut, and epoch rules for direct writes. |
+| Readback buffers | GPU writes into READBACK resources; the CPU reads only after the submission has completed. Reuse is fenced by the last submission using each buffer. | GPU-write/CPU-read; keep the readback heap and fence-aware reuse path. |
+| Staging arenas | CPU fills upload pieces; submissions copy them to card memory. An arena rewinds only after it has no waiting pieces and its highest consuming submission has finished. | CPU-write/GPU-read; keep the existing submission-based retirement and idle trimming. |
+| Generic shadow copies | CPU refreshes changed title-memory ranges; GPU may read and write the copies; the merge path preserves concurrent CPU writes by applying only GPU-changed runs. | Mixed at whole-resource level. Keep existing dirty journals, snapshots, and merge semantics. |
+| GPU-owned/alias copies | The copy may be GPU-read or GPU-written, while host-side placement and aliasing determine who can see the same bytes. | Mixed unless a specific resource/range has stronger evidence; do not infer direct-map eligibility from a pool label. |
+
+The audit deliberately leaves mixed families on their existing paths. Their synchronization and alias rules already carry finer-grained truth than a single allocation-wide access label.
+
 ## Design rules
 
 1. Keep one source of truth for title-memory writes, aliases, and GPU-write flights; do not create a parallel dirty tracker.
@@ -34,8 +47,9 @@ The first implementation step adds conservative access-pattern labels to the exi
 - [x] Phase 1: audit memory placement, staging, dirty tracking, shadow merge, direct-write paths, and budget management.
 - [x] Phase 2 (initial slice): classify existing pools by dominant access pattern and expose the classification in memory diagnostics.
 - [x] Phase 2 (resource-level, first class): buffer objects are CPU-write/GPU-read while they remain in the uploaded-object class. A CPU read lock changes their classification to GPU-write/CPU-read. A declared shader write, copy destination, or layer write remains mixed unless an actual CPU read is observed, because GPU production alone does not establish CPU consumption. The opt-in direct mapped path permits only CPU-write/GPU-read resources. Diagnostics also separate live CPU-mapped `GPU_UPLOAD` buffer-object copies (count and rounded bytes) from ordinary uploaded copies; existing direct-write counters continue to report in-place writes versus queued fallbacks.
-- [ ] Phase 2 (resource-level): classify the remaining shadow-copy, fed-heap, readback, and scratch resource families at their allocation and use sites.
-- [ ] Phase 3: evaluate direct GPU-visible memory per eligible resource class; retain the queued-copy fallback.
+- [x] Phase 2 (resource-level audit): map uploaded objects, fed heap, readback buffers, staging arenas, generic shadows, and GPU-owned/alias copies to their observed data flow. Mixed families retain their existing synchronization and are not made direct-map candidates by pool hints.
+- [x] Phase 3 (first guarded slice): the existing opt-in buffer-object GPU_UPLOAD path now requires a live CPU-write/GPU-read resource classification, driver capability, and a successful mapping; ordinary device-local/copy fallbacks remain intact. Live mapped-copy count/bytes are reported in diagnostics.
+- [ ] Phase 3 (measurement): compare mapped GPU_UPLOAD against the existing device-local/queued path on the target hardware before considering any wider eligibility or a default change.
 - [ ] Phase 4: improve dirty-range precision only where profiling shows work remains after existing journals, sub-page masks, and clean-span skips.
 - [ ] Phase 5: add adaptive placement only when it can be driven by measured access/transfer behavior and bounded by the existing memory budget.
 - [ ] Phase 6: profile descriptor translation and submission overhead; optimize only measured hot paths.
