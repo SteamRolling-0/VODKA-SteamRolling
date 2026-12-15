@@ -1192,7 +1192,7 @@ mod access_tests {
 
     #[test]
     fn disabled_object_direct_keeps_the_atomic_class_exit_path() {
-        use std::sync::mpsc;
+        use std::sync::{mpsc, Arc};
         use std::thread;
         use std::time::Duration;
 
