@@ -1191,6 +1191,33 @@ mod access_tests {
     }
 
     #[test]
+    fn disabled_object_direct_keeps_the_atomic_class_exit_path() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let mut object = Object::new(0xA000, 0x200, 0, 0, Heap::WcHeap, false, false);
+        Arc::get_mut(&mut object).expect("the new object has one owner").direct_enabled = false;
+
+        // Holding the direct mutex must not delay the original atomic-only
+        // transition when object-direct mode is disabled.
+        let held = object.direct_access.lock().unwrap_or_else(|e| e.into_inner());
+        let (sent, received) = mpsc::channel();
+        let exiting_object = Arc::clone(&object);
+        let exiting = thread::spawn(move || {
+            let changed = exiting_object.mark_left(Leave::ShaderWrites);
+            sent.send(changed).expect("the test receiver remains alive");
+        });
+
+        let timely = received.recv_timeout(Duration::from_secs(2));
+        drop(held);
+        let changed = exiting.join().expect("class-exit thread should finish");
+        assert_eq!(timely, Ok(true), "the disabled path must not wait for the direct mutex");
+        assert!(changed);
+        assert_eq!(object.access(), Access::Mixed);
+    }
+
+    #[test]
     fn concurrent_direct_write_and_class_exit_never_admit_a_stale_mapping() {
         use std::sync::{Arc, Barrier};
         use std::thread;
