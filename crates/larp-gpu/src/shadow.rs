@@ -1926,10 +1926,10 @@ pub(crate) fn uploaded_copies() -> [u64; 2] {
 /// Live buffer-object copies made in CPU-mapped D3D12 GPU_UPLOAD memory,
 /// and their 64 KiB-rounded allocation size. Kept apart from device-local
 /// uploaded copies so direct-mode A/B runs can show the actual allocation mix.
+#[cfg(feature = "diagnostics")]
 static UPLOADED_DIRECT_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[cfg(feature = "diagnostics")]
 pub(crate) fn uploaded_direct_copies() -> [u64; 2] {
     std::array::from_fn(|i| UPLOADED_DIRECT_LIVE[i].load(Ordering::Relaxed))
 }
@@ -1949,6 +1949,7 @@ impl Drop for Shadow {
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
             UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
             if self.object_direct.is_some() {
                 UPLOADED_DIRECT_LIVE[0].fetch_sub(1, Ordering::Relaxed);
                 UPLOADED_DIRECT_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
@@ -2731,6 +2732,7 @@ impl Shadow {
         shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
         if shadow.object_direct.is_some() {
             UPLOADED_DIRECT_LIVE[0].fetch_add(1, Ordering::Relaxed);
             UPLOADED_DIRECT_LIVE[1].fetch_add(size, Ordering::Relaxed);
