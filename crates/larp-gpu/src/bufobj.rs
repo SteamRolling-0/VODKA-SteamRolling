@@ -972,34 +972,28 @@ pub(crate) fn report(frames: f64) {
     };
     let per = |i: usize| d[i] as f64 / frames;
     let mb = |i: usize| d[i] as f64 / 1e6 / frames;
-    let (alive, alive_bytes, left, left_bytes, used) = {
+    let (alive, alive_bytes, left, left_bytes, used, access) = {
         let map = objects();
         let mut v = (0u64, 0u64, 0u64, 0u64, 0u64);
-        for o in map.values() {
-            if o.in_class() {
+        let mut access = [[0u64; 2]; 3];
+        for object in map.values() {
+            if object.in_class() {
                 v.0 += 1;
-                v.1 += o.len as u64;
-                v.4 += u64::from(o.used.load(Relaxed));
+                v.1 += object.len as u64;
+                v.4 += u64::from(object.used.load(Relaxed));
             } else {
                 v.2 += 1;
-                v.3 += o.len as u64;
+                v.3 += object.len as u64;
             }
-        }
-        v
-    };
-    let access = {
-        let map = objects();
-        let mut counts = [[0u64; 2]; 3];
-        for object in map.values() {
             let class = match object.access() {
                 crate::hostmem::Access::CpuWriteGpuRead => 0,
                 crate::hostmem::Access::GpuWriteCpuRead => 1,
                 crate::hostmem::Access::GpuReadMostly | crate::hostmem::Access::Mixed => 2,
             };
-            counts[class][0] += 1;
-            counts[class][1] += object.len as u64;
+            access[class][0] += 1;
+            access[class][1] += object.len as u64;
         }
-        counts
+        (v.0, v.1, v.2, v.3, v.4, access)
     };
     let [copies, copy_bytes] = crate::shadow::uploaded_copies();
     let [direct_copies, direct_bytes] = crate::shadow::uploaded_direct_copies();
