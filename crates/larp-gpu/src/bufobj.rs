@@ -1275,6 +1275,49 @@ mod access_tests {
     }
 
     #[test]
+    fn concurrent_class_exits_keep_exactly_one_sticky_first_reason() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let reasons = [
+            (Leave::ReadLock, Access::GpuWriteCpuRead),
+            (Leave::ShaderWrites, Access::Mixed),
+            (Leave::CopyDest, Access::Mixed),
+            (Leave::LayerWrite, Access::Mixed),
+        ];
+
+        for i in 0..32 {
+            let mut object = Object::new(0x80_000 + i * 0x1000, 0x200, 0, 0, Heap::WcHeap, false, false);
+            // Exercise the same guarded transition used by opted-in objects,
+            // independent of this test process's environment variable.
+            Arc::get_mut(&mut object).expect("the new object has one owner").direct_enabled = true;
+            let start = Arc::new(Barrier::new(reasons.len() + 1));
+            let mut workers = Vec::with_capacity(reasons.len());
+
+            for (reason, _) in reasons {
+                let contender = Arc::clone(&object);
+                let gate = Arc::clone(&start);
+                workers.push(thread::spawn(move || {
+                    gate.wait();
+                    (reason, contender.mark_left(reason))
+                }));
+            }
+
+            start.wait();
+            let outcomes: Vec<_> = workers.into_iter().map(|worker| worker.join().expect("exit thread should finish")).collect();
+            let winners: Vec<_> = outcomes.iter().filter(|(_, changed)| *changed).map(|(reason, _)| *reason).collect();
+            assert_eq!(winners.len(), 1, "exactly one first-exit reason must win");
+            let expected = reasons
+                .iter()
+                .find_map(|(reason, access)| (*reason == winners[0]).then_some(*access))
+                .expect("the winner must be one of the supported reasons");
+            assert_eq!(object.access(), expected, "the winning reason is sticky");
+            assert!(!object.direct_upload_eligible());
+            assert!(object.direct_upload_lock().is_none());
+        }
+    }
+
+    #[test]
     fn uploaded_object_access_tracks_its_first_exit_conservatively() {
         for (i, (reason, expected)) in [
             (Leave::ReadLock, Access::GpuWriteCpuRead),
