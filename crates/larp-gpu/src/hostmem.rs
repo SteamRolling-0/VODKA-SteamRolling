@@ -183,7 +183,7 @@ impl Pool {
     pub(crate) fn access(self) -> Access {
         match self {
             Pool::Streamed | Pool::Geometry => Access::GpuReadMostly,
-            Pool::FedHeap | Pool::Bind | Pool::Upload => Access::CpuWriteGpuRead,
+            Pool::Bind | Pool::Upload => Access::CpuWriteGpuRead,
             Pool::ReadBack => Access::GpuWriteCpuRead,
             Pool::Textures
             | Pool::Copies
@@ -553,7 +553,7 @@ mod access_tests {
             (Pool::Streamed, Access::GpuReadMostly),
             (Pool::Textures, Access::Mixed),
             (Pool::Copies, Access::Mixed),
-            (Pool::FedHeap, Access::CpuWriteGpuRead),
+            (Pool::FedHeap, Access::Mixed),
             (Pool::Geometry, Access::GpuReadMostly),
             (Pool::RayTracing, Access::Mixed),
             (Pool::Bind, Access::CpuWriteGpuRead),
@@ -587,6 +587,6 @@ mod access_tests {
         let pc = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
         assert_eq!(place_of(&card), Place::Card);
         assert_eq!(place_of(&pc), Place::Pc);
-        assert_eq!(Pool::FedHeap.access(), Access::CpuWriteGpuRead);
+        assert_eq!(Pool::FedHeap.access(), Access::Mixed);
     }
 }
