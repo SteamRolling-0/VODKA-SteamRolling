@@ -237,7 +237,7 @@ pub(crate) fn line(frames: f64) {
     let c: [u64; 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     let all = c[0] + c[2] + c[4];
     tracing::info!(
-        "buffer objects written in place at their closes (LARP_OBJECT_DIRECT=1) per frame: {:.1} ({:.2} MB); queued \\
+        "buffer objects written in place at their closes (LARP_OBJECT_DIRECT=1) per frame: {:.1} ({:.2} MB); queued \
          for submission ordering (an upload pending, a submission in flight or a cut not handed off): {:.1} ({:.2} MB); \\
          queued because the object had left its uploaded class: {:.1} ({:.2} MB); {:.1} % in place",
         c[0] as f64 / frames,
