@@ -47,6 +47,9 @@ try {
             '-p', 'larp-deflate', '-p', 'larp-opus',
             '-p', 'larp-gpu', '-p', 'larp-shader', '-p', 'larp-hle', '-p', 'larp-game', '-p', 'larp-ultrawide'
         )
+        # The regular runtime tests use default features; keep the diagnostics-only
+        # reporting paths type-checked as well without running a second test suite.
+        Invoke-Check $cargo @('check', '--locked', '-p', 'larp-gpu', '--features', 'diagnostics')
         Invoke-Check $cargo @('test', '--locked', '-p', 'larp')
 
         # The CLI build normally populates target/shader-replace. Skip only
