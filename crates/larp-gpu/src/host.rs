@@ -17279,13 +17279,15 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of a CPU-visible buffer.
+        let read = D3D12_RANGE::default();
+        // SAFETY: plain creation and mapping of a CPU-visible buffer. The empty
+        // read range tells D3D12 that the CPU will not read write-combined memory.
         let made = unsafe {
             self.device
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
+                    b.Map(0, Some(&raw const read), Some(&mut data))
                 })
         };
         match made {
@@ -17298,8 +17300,9 @@ impl Host {
             )),
             Ok(()) => {
                 if let Some(buffer) = buffer.as_ref() {
-                    // SAFETY: Map succeeded; balance it before releasing the unusable resource.
-                    unsafe { buffer.Unmap(0, None) };
+                    let written = D3D12_RANGE::default();
+                    // SAFETY: Map succeeded, but no CPU bytes were written; report an empty range.
+                    unsafe { buffer.Unmap(0, Some(&raw const written)) };
                 }
                 tracing::warn!(size, "host buffers: a buffer in card memory returned a null CPU mapping");
                 None
@@ -17520,8 +17523,15 @@ impl Host {
         let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
         // SAFETY: a live buffer in a CPU-visible heap; nothing read back:
         // the range is empty, so the mapping is write-only over PCIe.
-        if unsafe { buffer.Map(0, Some(&raw const read), Some(&mut data)) }.is_err() || data.is_null() {
-            tracing::warn!(size, "host buffers: a buffer in card memory the CPU maps could not be mapped");
+        if let Err(error) = unsafe { buffer.Map(0, Some(&raw const read), Some(&mut data)) } {
+            tracing::warn!(error = %error, size, "host buffers: a buffer in card memory the CPU maps could not be mapped");
+            return None;
+        }
+        if data.is_null() {
+            let written = D3D12_RANGE::default();
+            // SAFETY: Map succeeded, but no CPU bytes were written; report an empty range.
+            unsafe { buffer.Unmap(0, Some(&raw const written)) };
+            tracing::warn!(size, "host buffers: a buffer in card memory returned a null CPU mapping");
             return None;
         }
         crate::hostmem::heap(pool, &heap);
