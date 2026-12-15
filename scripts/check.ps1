@@ -47,8 +47,8 @@ try {
             '-p', 'larp-deflate', '-p', 'larp-opus',
             '-p', 'larp-gpu', '-p', 'larp-shader', '-p', 'larp-hle', '-p', 'larp-game', '-p', 'larp-ultrawide'
         )
-        # The regular runtime tests use default features; keep the diagnostics-only
-        # reporting paths type-checked as well without running a second test suite.
+        # The regular runtime tests use default features; type-check and run the
+        # diagnostics-feature GPU tests as a separate pass.
         Invoke-Check $cargo @('check', '--locked', '-p', 'larp-gpu', '--features', 'diagnostics')
         # Roadmap II changes optional diagnostics paths; execute their unit tests too,
         # rather than only type-checking the feature-enabled library.
