@@ -142,6 +142,43 @@ impl Pool {
     }
 }
 
+/// The dominant access pattern of a pool, used as a conservative hint by
+/// hybrid-memory policy. This is pool-level intent, not a guarantee about
+/// every allocation: callers must retain their existing synchronization and
+/// heap-capability checks before selecting a placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    /// The GPU predominantly consumes data; CPU writes happen at creation
+    /// or during infrequent updates.
+    GpuReadMostly,
+    /// The CPU produces data that the GPU consumes.
+    CpuWriteGpuRead,
+    /// The GPU produces data that the CPU later consumes.
+    GpuWriteCpuRead,
+    /// Both processors read and write, or access varies materially by use.
+    Mixed,
+}
+
+impl Pool {
+    /// Conservative dominant access pattern for this pool. A future
+    /// allocation-aware policy may refine this hint at the resource level.
+    pub(crate) fn access(self) -> Access {
+        match self {
+            Pool::Streamed | Pool::Geometry => Access::GpuReadMostly,
+            Pool::FedHeap | Pool::Bind | Pool::Upload => Access::CpuWriteGpuRead,
+            Pool::ReadBack => Access::GpuWriteCpuRead,
+            Pool::Textures
+            | Pool::Copies
+            | Pool::RayTracing
+            | Pool::FrameGen
+            | Pool::Sharpen
+            | Pool::RayReconstruction
+            | Pool::Diagnostics
+            | Pool::AliasPool => Access::Mixed,
+        }
+    }
+}
+
 /// Where memory lies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -485,5 +522,46 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
         tracing::info!("{msg}");
     } else {
         tracing::debug!("{msg}");
+    }
+}
+
+
+#[cfg(test)]
+mod access_tests {
+    use super::{Access, Pool};
+
+    #[test]
+    fn pool_access_hints_cover_every_pool_and_match_their_data_flow() {
+        let expected = [
+            (Pool::Streamed, Access::GpuReadMostly),
+            (Pool::Textures, Access::Mixed),
+            (Pool::Copies, Access::Mixed),
+            (Pool::FedHeap, Access::CpuWriteGpuRead),
+            (Pool::Geometry, Access::GpuReadMostly),
+            (Pool::RayTracing, Access::Mixed),
+            (Pool::Bind, Access::CpuWriteGpuRead),
+            (Pool::FrameGen, Access::Mixed),
+            (Pool::Sharpen, Access::Mixed),
+            (Pool::RayReconstruction, Access::Mixed),
+            (Pool::Upload, Access::CpuWriteGpuRead),
+            (Pool::ReadBack, Access::GpuWriteCpuRead),
+            (Pool::Diagnostics, Access::Mixed),
+            (Pool::AliasPool, Access::Mixed),
+        ];
+        for (pool, access) in expected {
+            assert_eq!(pool.access(), access, "{}", pool.name());
+        }
+    }
+
+    #[test]
+    fn access_hints_do_not_change_heap_location_accounting() {
+        use super::{Place, place_of};
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let card = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let pc = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        assert_eq!(place_of(&card), Place::Card);
+        assert_eq!(place_of(&pc), Place::Pc);
+        assert_eq!(Pool::FedHeap.access(), Access::CpuWriteGpuRead);
     }
 }
