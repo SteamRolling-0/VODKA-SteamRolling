@@ -64,3 +64,12 @@ The audit deliberately leaves mixed families on their existing paths. Their sync
 - No core game executable or game files modified; no files under `D:\\fox` touched.
 - No official game build or package produced during Roadmap II.
 - Performance changes require repeatable A/B measurements at 2560×1600 with DLSS Performance and Frame Generation off; report mean, 1% lows, P95/P99 frame time, transfer volume, and VRAM use. A faster mean with worse lows or latency is not an acceptable win.
+
+### Direct-memory A/B protocol
+
+- Establish the baseline with both `LARP_OBJECT_DIRECT` and `LARP_HEAP_DIRECT` unset or set to `0`.
+- Test buffer-object mapping by changing only `LARP_OBJECT_DIRECT=1`; keep heap-direct off so the two direct paths are not conflated.
+- Evaluate the fed-heap path separately by restoring object-direct off and changing only `LARP_HEAP_DIRECT=1`.
+- Keep the scene/route, graphics settings, driver, shader cache state, capture duration, and background activity the same. Use at least three runs per condition and compare the median result.
+- Capture mean FPS, 1% low, P95/P99 frame time, CPU/GPU frame time, VRAM used and budget, transfer/copy volume, direct mapped copy count/bytes, and in-place versus queued writes.
+- Do not promote either direct path to a default based on one run. Reject a mean-FPS gain that worsens 1% lows, P95/P99 latency, hitching, or VRAM headroom.
