@@ -160,9 +160,10 @@ impl Readback {
         let finished = crate::host::finished();
         {
             let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(b) = buffers.iter_mut().find(|(_, used)| *used <= finished) {
-                b.1 = number;
-                return Some(b.0.clone());
+            if let Some(index) = reusable_buffer_index(&buffers, finished) {
+                let buffer = &mut buffers[index];
+                buffer.1 = number;
+                return Some(buffer.0.clone());
             }
         }
         let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, self.len as u64)?;
@@ -220,6 +221,11 @@ impl Readback {
             None => Compared::Different { now, seq, had_hash: false },
         }
     }
+}
+
+/// Index of the first readback buffer whose last consuming submission has finished.
+fn reusable_buffer_index<T>(buffers: &[(T, u64)], finished: u64) -> Option<usize> {
+    buffers.iter().position(|(_, used)| *used <= finished)
 }
 
 /// Outcome of [`Readback::compare_seqlocked`].
@@ -1019,4 +1025,24 @@ mod readback_index_tests {
     fn index_threshold_keeps_small_batches_on_the_linear_path() {
         assert_eq!(super::READBACK_INDEX_THRESHOLD, 8);
     }
+
+    #[test]
+    fn readback_buffers_are_reused_only_after_their_last_submission_finishes() {
+        let mut buffers = vec![("first", 12), ("second", 9), ("third", 15)];
+
+        // Completion is inclusive: once submission 9 has finished, its
+        // buffer can be reused, but buffers used by 12 and 15 remain in flight.
+        assert_eq!(super::reusable_buffer_index(&buffers, 8), None);
+        assert_eq!(super::reusable_buffer_index(&buffers, 9), Some(1));
+        assert_eq!(super::reusable_buffer_index(&buffers, 11), Some(1));
+
+        // Reusing it stamps the new consuming submission, so the next lookup
+        // cannot select it again until that newer submission finishes.
+        let index = super::reusable_buffer_index(&buffers, 9).unwrap();
+        buffers[index].1 = 20;
+        assert_eq!(super::reusable_buffer_index(&buffers, 19), None);
+        assert_eq!(super::reusable_buffer_index(&buffers, 20), Some(0));
+    }
+
+
 }
