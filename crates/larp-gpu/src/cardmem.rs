@@ -635,6 +635,25 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     true
 }
 
+/// Whether an optional CPU-mapped GPU_UPLOAD allocation may consume card memory.
+///
+/// Unlike ordinary placeable copies, a mapped direct path is not required for
+/// correctness: when DXGI cannot provide a budget sample, keep the existing
+/// device-local/copy-queue path rather than making an unbounded mapped allocation.
+pub(crate) fn may_map_gpu_upload(bytes: u64) -> bool {
+    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut look);
+    if !mapped_placement_allowed(look.figures, bytes, look.placed, upscaler_on()) {
+        return false;
+    }
+    look.placed += bytes;
+    true
+}
+
+fn mapped_placement_allowed(f: Option<Figures>, bytes: u64, placed: u64, upscaler: bool) -> bool {
+    f.is_some_and(|f| bytes <= placement_room_since(f, placed, upscaler))
+}
+
 fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
     placement_cap(f.budget, upscaler).saturating_sub(f.used.saturating_add(placed))
 }
@@ -816,6 +835,38 @@ mod tests {
         assert!(committed.is_some());
         assert!(ram_free.is_some());
         assert!(commit_free.is_some());
+    }
+
+    #[test]
+    fn mapped_gpu_upload_requires_a_known_budget_and_respects_reserved_headroom() {
+        let budget = 8 * GIB;
+        let f = Figures { budget, system: budget, used: 4 * GIB };
+        let ordinary_room = placement_room_since(f, 0, false);
+        let mapped_room = placement_room_since(f, 0, true);
+
+        // Unknown DXGI figures must disable only the optional mapped route.
+        assert!(!mapped_placement_allowed(None, 1, 0, false));
+        // Preserve the existing ordinary-placement policy when figures are absent.
+        assert!(mapped_room > 0);
+        assert!(ordinary_room > mapped_room);
+
+        // A mapped allocation may consume the exact remaining allowance, but
+        // never one byte more or an amount that would exceed it cumulatively.
+        assert!(mapped_placement_allowed(Some(f), mapped_room, 0, true));
+        assert!(!mapped_placement_allowed(Some(f), mapped_room + 1, 0, true));
+        assert!(mapped_placement_allowed(Some(f), mapped_room - 1, 1, true));
+        assert!(!mapped_placement_allowed(Some(f), mapped_room, 1, true));
+    }
+
+    #[test]
+    fn mapped_gpu_upload_is_denied_when_the_sampled_card_budget_is_already_full() {
+        let budget = 8 * GIB;
+        let cap = placement_cap(budget, false);
+        let f = Figures { budget, system: budget, used: cap };
+        assert!(!mapped_placement_allowed(Some(f), 1, 0, false));
+
+        let over = Figures { used: cap + 1, ..f };
+        assert!(!mapped_placement_allowed(Some(over), 1, 0, false));
     }
 
     #[test]
