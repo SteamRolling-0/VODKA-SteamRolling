@@ -1164,6 +1164,17 @@ mod access_tests {
     use crate::hostmem::Access;
 
     #[test]
+    fn direct_upload_guard_excludes_the_class_exit_transition() {
+        let object = Object::new(0x9000, 0x200, 0, 0, Heap::WcHeap, false, false);
+        let guard = object.direct_upload_lock().expect("object is initially eligible");
+        assert!(object.direct_access.try_lock().is_err());
+
+        drop(guard);
+        object.leave(Leave::ShaderWrites);
+        assert!(!object.direct_upload_eligible());
+    }
+
+    #[test]
     fn uploaded_object_access_tracks_its_first_exit_conservatively() {
         for (i, (reason, expected)) in [
             (Leave::ReadLock, Access::GpuWriteCpuRead),
