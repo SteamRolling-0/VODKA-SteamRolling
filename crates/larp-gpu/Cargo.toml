@@ -12,6 +12,7 @@ blake3.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
 larp-tracy.workspace = true
+larp-core.workspace = true
 anyhow.workspace = true
 smallvec = "1.16"
 larp-formats.workspace = true

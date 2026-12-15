@@ -2853,13 +2853,35 @@ mod queue_tests {
                 ..test_req(packed.len() as u32, bc << 1)
             });
             release::<File>(file.cast()); // The queue owns the remaining reference.
+
+            // Keep file I/O separate from BCPack decoding so a Windows-only
+            // INVALID_DATA result identifies the failing stage.
+            if case == "bc4" {
+                let source = read_file_bytes(&request)
+                    .unwrap_or_else(|hr| panic!("BC4 file read failed: HRESULT {hr:#010x}"));
+                assert_eq!(&source[..], packed, "BC4 file bytes differ from fixture");
+                let tables = bcpack_tables().expect("built-in BCPack tables");
+                let mut decoded = vec![0; request.destination_size as usize];
+                bcpack::decode(bc as u8, &source, &mut decoded, tables)
+                    .unwrap_or_else(|error| panic!("BC4 direct decode failed: {error}"));
+            }
             let result = execute(&request, Some(&Destination::Title));
             drop(request);
             (result, out)
         };
 
         let (result, out) = run("bc4", 4, &BC4);
-        assert!(matches!(result, Ok(Served::Decoded)));
+        assert!(
+            matches!(result, Ok(Served::Decoded)),
+            "BC4 file request failed: {}",
+            match result {
+                Ok(Served::Plain) => "unexpected plain read".to_owned(),
+                Ok(Served::Stored) => "unexpected stored result".to_owned(),
+                Ok(Served::Failed) => "unexpected failed result".to_owned(),
+                Ok(Served::Decoded) => "decoded".to_owned(),
+                Err(hr) => format!("HRESULT {hr:#010x}"),
+            }
+        );
         assert_eq!(out, [0x80, 0x80, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24]);
         let (result, out) = run("bc1", 1, &BC1);
         assert!(matches!(result, Ok(Served::Decoded)));

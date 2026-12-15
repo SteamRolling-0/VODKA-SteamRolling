@@ -254,8 +254,8 @@ impl Shader {
     pub(crate) fn dxil_bytes(&self, quad: bool, fallback: bool) -> Option<Arc<[u8]>> {
         self.dxil_bytes_with(quad, fallback, &reload_dxil)
     }
-    /// Like [`Self::dxil_bytes`], also selecting the unpromoted (`lean`) translation when
-    /// requested by the 64-DWORD root-signature budget guard.
+    /// Select the stock-binding translation used when a promoted root signature
+    /// exceeds D3D12's 64-DWORD budget.
     pub(crate) fn dxil_bytes_for(&self, quad: bool, fallback: bool, lean: bool) -> Option<Arc<[u8]>> {
         if lean {
             let t = self.unpromoted_translated(quad)?;
@@ -320,8 +320,7 @@ impl Shader {
             || {
                 let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let unpromoted = crate::shader_cache::replacement_abi(&self.container, &self.hash, Some(self.stage));
-                let mut done = translate(&self.container, false, unpromoted, spill_cell);
+                let mut done = translate(&self.container, false, false, spill_cell);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -466,11 +465,8 @@ impl Shader {
         })
     }
 
-    /// The translation with no binding promoted out of its tables
-    /// (`larp_shader::emit::with_promote_cbvs_disabled`) and no replacement:
-    /// the stage's smallest set of root parameters. Stored in a side table so
-    /// `struct Shader`'s layout stays unchanged across parallel workers.
-    #[inline(always)]
+    /// Translation with descriptor promotions disabled, cached separately from
+    /// the normal and quad-mask variants.
     pub(crate) fn unpromoted_translated(&self, quad: bool) -> Option<&Translated> {
         if self.container.is_empty() {
             return self.translated();
@@ -486,38 +482,16 @@ impl Shader {
         if let Some(t) = slot.get() {
             return t.as_ref();
         }
-        self.unpromoted_translated_slow(slot, quad)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn unpromoted_translated_slow(
-        &self,
-        slot: &'static OnceLock<Option<Translated>>,
-        quad: bool,
-    ) -> Option<&'static Translated> {
         timed(slot, || {
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
-            let zone = larp_tracy::zone!(
-                "shader translation (unpromoted fallback)",
-                "{} {}",
-                self.stage,
-                self.hash
-            );
+            let zone = larp_tracy::zone!("shader translation (unpromoted fallback)", "{} {}", self.stage, self.hash);
             let done = translate(&self.container, quad, true, spill_cell);
             drop(zone);
             match done {
-                Ok(mut t) => {
-                    t.store_dxil();
-                    Some(t)
-                }
+                Ok(mut t) => { t.store_dxil(); Some(t) }
                 Err(e) => {
-                    tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        "shader: unpromoted fallback does not translate"
-                    );
+                    tracing::warn!(stage = self.stage, hash = %self.hash, error = %e,
+                        "shader: unpromoted fallback does not translate");
                     None
                 }
             }
@@ -800,14 +774,11 @@ fn translate(
     if let Some(cell) = builder_spilled {
         let _ = cell.set(programs.iter().any(larp_shader::spill::is_spilled));
     }
-    let host = if quad_masked && unpromoted {
-        crate::shader_cache::host_shader_quad_unpromoted(container)?
-    } else if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else if unpromoted {
-        crate::shader_cache::host_shader_unpromoted(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
+    let host = match (quad_masked, unpromoted) {
+        (true, true) => crate::shader_cache::host_shader_quad_unpromoted(container)?,
+        (false, true) => crate::shader_cache::host_shader_unpromoted(container)?,
+        (true, false) => crate::shader_cache::host_shader_quad_masked(container)?,
+        (false, false) => crate::shader_cache::host_shader(container)?,
     };
     Ok(native_half(host, programs))
 }
@@ -865,21 +836,42 @@ pub(crate) fn is_builder(this: This) -> bool {
 /// Classifies a console program's store capabilities in a single GFX10 decode pass (#1700):
 /// `(stores, stores_by_address, stores_images)`. Unknown/undecodable programs or indirect
 /// jumps fail closed (`true`). Scratch stores never count as buffer or address stores.
-fn store_flags(program: &larp_shader::NativeProgram) -> (bool, bool, bool) {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return (true, true, true);
-    };
+/// Classifies decoded instruction names. Unknown names remain conservative;
+/// descriptor-backed SMEM stores do not widen raw-address copyback.
+fn store_flags_for<'a>(
+    instructions: impl IntoIterator<
+        Item = (larp_shader::gfx10::Encoding, Option<&'a str>),
+    >,
+) -> (bool, bool, bool) {
+    use larp_shader::gfx10::Encoding;
     let (mut stores, mut by_address, mut images) = (false, false, false);
-    for i in &code {
-        let name = i.name();
-        match i.encoding {
+    for (encoding, name) in instructions {
+        match encoding {
             Encoding::Mubuf | Encoding::Mtbuf => {
                 if name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
                     stores = true;
                 }
             }
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
+            // s_buffer_* accesses use a descriptor and are covered by view
+            // tracking. Only scalar-address SMEM operations belong to the
+            // title-memory-by-address copyback path.
+            Encoding::Smem => match name {
+                Some(n) if n.starts_with("s_buffer_") => {
+                    if n.contains("store") || n.contains("atomic") {
+                        stores = true;
+                    }
+                }
+                Some(n) if n.contains("store") || n.contains("atomic") => {
+                    stores = true;
+                    by_address = true;
+                }
+                None => {
+                    stores = true;
+                    by_address = true;
+                }
+                _ => {}
+            },
+            Encoding::Flat | Encoding::Global => {
                 if name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
                     stores = true;
                     by_address = true;
@@ -903,6 +895,88 @@ fn store_flags(program: &larp_shader::NativeProgram) -> (bool, bool, bool) {
         }
     }
     (stores, by_address, images)
+}
+
+fn store_flags(program: &larp_shader::NativeProgram) -> (bool, bool, bool) {
+    use larp_shader::gfx10::decode;
+    let Ok(code) = decode(&program.code) else {
+        return (true, true, true);
+    };
+    store_flags_for(code.iter().map(|i| (i.encoding, i.name())))
+}
+
+#[cfg(test)]
+mod store_flags_tests {
+    use super::store_flags_for;
+    use larp_shader::gfx10::Encoding;
+
+    fn one(encoding: Encoding, name: Option<&str>) -> (bool, bool, bool) {
+        store_flags_for([(encoding, name)])
+    }
+
+    #[test]
+    fn descriptor_backed_buffer_stores_are_not_raw_address_stores() {
+        for encoding in [Encoding::Mubuf, Encoding::Mtbuf] {
+            assert_eq!(one(encoding, Some("buffer_store_dword")), (true, false, false));
+            assert_eq!(one(encoding, Some("buffer_atomic_add")), (true, false, false));
+        }
+        assert_eq!(one(Encoding::Smem, Some("s_buffer_store_dword")), (true, false, false));
+        assert_eq!(one(Encoding::Smem, Some("s_buffer_atomic_add")), (true, false, false));
+    }
+
+    #[test]
+    fn scalar_and_flat_global_stores_are_raw_address_writes() {
+        assert_eq!(one(Encoding::Smem, Some("s_store_dword")), (true, true, false));
+        assert_eq!(one(Encoding::Smem, Some("s_atomic_add")), (true, true, false));
+        assert_eq!(one(Encoding::Flat, Some("flat_store_dword")), (true, true, false));
+        assert_eq!(one(Encoding::Global, Some("global_atomic_add")), (true, true, false));
+    }
+
+    #[test]
+    fn image_stores_are_classified_separately_from_buffer_copyback() {
+        assert_eq!(one(Encoding::Mimg, Some("image_store")), (false, false, true));
+        assert_eq!(one(Encoding::Mimg, Some("image_atomic_swap")), (false, false, true));
+    }
+
+    #[test]
+    fn scratch_and_read_only_instructions_do_not_declare_writes() {
+        for (encoding, name) in [
+            (Encoding::Mubuf, "buffer_load_dword"),
+            (Encoding::Mubuf, "buffer_store_dword_scratch"),
+            (Encoding::Mtbuf, "buffer_load_format_x"),
+            (Encoding::Smem, "s_load_dword"),
+            (Encoding::Flat, "flat_load_dword"),
+            (Encoding::Flat, "flat_store_dword_scratch"),
+            (Encoding::Global, "global_load_dword"),
+            (Encoding::Mimg, "image_load"),
+            (Encoding::Sop1, "s_mov_b32"),
+        ] {
+            assert_eq!(one(encoding, Some(name)), (false, false, false), "{name}");
+        }
+    }
+
+    #[test]
+    fn unknown_store_encodings_and_indirect_control_flow_fail_closed() {
+        assert_eq!(one(Encoding::Mubuf, None), (true, false, false));
+        assert_eq!(one(Encoding::Flat, None), (true, true, false));
+        assert_eq!(one(Encoding::Mimg, None), (false, false, true));
+        assert_eq!(one(Encoding::Smem, None), (true, true, false));
+        assert_eq!(one(Encoding::Sop1, None), (true, true, false));
+        assert_eq!(one(Encoding::Sop1, Some("s_setpc_b64")), (true, true, false));
+        assert_eq!(one(Encoding::Sop1, Some("s_swappc_b64")), (true, true, false));
+    }
+
+    #[test]
+    fn stage_flags_accumulate_across_buffer_raw_and_image_stores() {
+        assert_eq!(
+            store_flags_for([
+                (Encoding::Mubuf, Some("buffer_store_dword")),
+                (Encoding::Flat, Some("flat_store_dword")),
+                (Encoding::Mimg, Some("image_store")),
+            ]),
+            (true, true, true),
+        );
+    }
 }
 
 #[repr(C)]
@@ -1583,30 +1657,7 @@ mod shed_tests {
 
     // Ported from DarlingLucia 03ad2d8 (LARP_SHED_DXIL).
     fn host_shader(dxil: Vec<u8>) -> larp_shader::emit::HostShader {
-        larp_shader::emit::HostShader {
-            stage: larp_shader::HwStage::Ps,
-            dxil,
-            user_data: Vec::new(),
-            samplers: Vec::new(),
-            static_samplers: Vec::new(),
-            root_cbvs: Vec::new(),
-            root_srvs: Vec::new(),
-            root_uavs: Vec::new(),
-            root_indexed_views: Vec::new(),
-            half_views: Vec::new(),
-            half_accesses: 0,
-            lds_meetings: [0; 2],
-            constant_reads: Vec::new(),
-            slot_views: Vec::new(),
-            promoted_cbvs: Vec::new(),
-            promoted_srvs: Vec::new(),
-            promoted_table_srvs: Vec::new(),
-            promoted_bundle: 0,
-            promoted_samplers: Vec::new(),
-            promoted_table_uavs: Vec::new(),
-            raw_uav_shift_base: 0,
-            packed_shifts: false,
-        }
+        larp_shader::emit::HostShader { stage: larp_shader::HwStage::Ps, dxil, user_data: Vec::new(), samplers: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), root_indexed_views: Vec::new(), half_views: Vec::new(), half_accesses: 0, lds_meetings: [0; 2], constant_reads: Vec::new(), slot_views: Vec::new(), promoted_cbvs: Vec::new(), promoted_srvs: Vec::new(), promoted_table_srvs: Vec::new(), promoted_bundle: 0, promoted_samplers: Vec::new(), promoted_table_uavs: Vec::new(), raw_uav_shift_base: 0, packed_shifts: false }
     }
     fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
         let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, dxil: Mutex::new(None), plan: OnceLock::new() };

@@ -282,10 +282,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             }
             _ => None,
         },
-        Target::FirstPersonFov | Target::NeuralRendering | Target::NeuralRenderingScale | Target::RainFix => None,
+        Target::FirstPersonFov | Target::NeuralRendering | Target::RainFix => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
+        Target::NeuralRenderingScale => parse_scale_env(&text, 0.5, 1.0),
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),

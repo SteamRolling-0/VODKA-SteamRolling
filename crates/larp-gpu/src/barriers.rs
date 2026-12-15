@@ -428,6 +428,32 @@ pub(crate) fn append_bracket(
     stats::add(stats::BRACKETS, (there.len() - start) as u64);
 }
 
+/// Appends the transitions for one texture directly into caller-owned
+/// buffers. Callers with small, bounded upload groups can keep these inline
+/// rather than allocating two intermediate vectors per texture.
+pub(crate) fn bracket_into(
+    texture: &crate::resource::HostTexture,
+    access: u32,
+    there: &mut impl Extend<Texture>,
+    back: &mut impl Extend<Texture>,
+) {
+    #[cfg(feature = "diagnostics")]
+    let mut added = 0u64;
+    for (sub, layout) in texture.layouts() {
+        if holds(layout, access) {
+            continue;
+        }
+        let [to, from] = around(&texture.texture, sub, layout, access);
+        there.extend([to]);
+        back.extend([from]);
+        #[cfg(feature = "diagnostics")]
+        { added += 1; }
+    }
+    #[cfg(feature = "diagnostics")]
+    stats::add(stats::BRACKETS, added);
+}
+
+
 fn bracket_range(resource: *mut core::ffi::c_void, sub: [u32; 6], layout: u32, access: u32) -> Option<[Texture; 2]> {
     (!holds(layout, access)).then(|| around_resource(resource, sub, layout, access))
 }

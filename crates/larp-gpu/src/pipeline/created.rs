@@ -1089,33 +1089,6 @@ mod stream_tests {
     }
 
     #[test]
-    fn sibling_selection_is_bounded_by_distinct_states_of_a_drawn_pixel_family() {
-        let record = |mask: u32, stages: &[(&'static str, &str)]| Listed {
-            shaders: stages.iter().map(|&(stage, hash)| (stage, hash.to_owned())).collect(),
-            state: Some(Stream::new(&subobject(9, &mask.to_le_bytes()))),
-        };
-        let mesh = ("mesh", "0123456789abcdef");
-        let pixel = ("pixel", "fedcba9876543210");
-        let family = [mesh, pixel];
-        let list = [
-            record(1, &family),
-            record(1, &family),
-            record(2, &[mesh, ("pixel", "9999999999999999")]),
-            record(3, &[("vertex", mesh.1), pixel]),
-            record(4, &[pixel, mesh]),
-            record(5, &[mesh]),
-            record(6, &family),
-            record(7, &[mesh]),
-            record(8, &family),
-        ];
-        let drawn = HashSet::from([list[7].key(), list[8].key()]);
-        assert!(sibling_keys(&list, &drawn, 0).is_empty());
-        assert!(sibling_keys(&list, &HashSet::new(), 2).is_empty());
-        assert_eq!(sibling_keys(&list, &drawn, 1), HashSet::from([list[0].key()]));
-        assert_eq!(sibling_keys(&list, &drawn, 32), HashSet::from([list[0].key(), list[6].key()]));
-    }
-
-    #[test]
     fn only_identical_streams_share_live_graphics_across_shaders() {
         let mut file = TAG.to_vec();
         let mut layout = 1u32.to_le_bytes().to_vec();

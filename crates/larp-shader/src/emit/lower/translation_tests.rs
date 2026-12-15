@@ -365,3 +365,284 @@ fn array_lod_reads_only_spatial_vgprs() {
         }
     }
 }
+
+
+// Exercise the SMEM scalar-buffer-load lowering on synthetic table and heap
+// descriptors. Every dword is consumed by a UAV store so the loads survive
+// DXIL emission and can be counted in the final container.
+mod scalar_buffer_load_tests {
+    use super::super::int_image_load_tests::{dxil_names, dxil_records, emit_program, s_mov_b32, vop1, vop2};
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::ir;
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    const fn s_load_dwordx4_at(dst: u8, base: u8, soffset: u8) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            (soffset as u32) << 25,
+        ]
+    }
+
+    const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25,
+        ]
+    }
+
+    const fn s_buffer_load(op: u8, dst: u8, base: u8) -> [u32; 2] {
+        [
+            0x3D << 26 | (op as u32) << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            // S30 is initialized to zero in the fixture. Using a real constant
+            // SGPR exercises the known, non-wrapping address vectorization path.
+            30 << 25,
+        ]
+    }
+
+    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    fn scalar_load_program(op: u8, count: u8, kind: ResourceType, heap: bool) -> NativeProgram {
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(30, 0x80)];
+        if heap {
+            words.push(s_mov_b32(7, 0x80));
+        } else {
+            words.push(s_mov_b32(6, 160));
+        }
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        if heap {
+            words.extend_from_slice(&s_load_dwordx4_at(12, 6, 1));
+        } else {
+            words.extend_from_slice(&s_load_dwordx4_at(12, 4, 6));
+        }
+        words.extend_from_slice(&s_buffer_load(op, 16, 12));
+        // Consume every loaded SGPR but emit only one UAV store, so the
+        // DXIL call count differs only by the number of raw-buffer loads.
+        words.push(vop1(0x001, 0, 16));
+        for k in 1..count {
+            words.push(vop1(0x001, 1, 16 + u16::from(k)));
+            words.push(vop2(0x25, 0, 1, 256));
+        }
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+
+        let mut layout = vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ];
+        if heap {
+            layout.push(RootParam {
+                root: RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 6,
+                slot: 2,
+            });
+        }
+        let mut used = vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }];
+        if !heap {
+            used.push(UsedResource {
+                kind,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            });
+        }
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout,
+            used,
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: if heap { 8 } else { 5 } << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// Counts calls to one named DXIL intrinsic rather than all calls in
+    /// the function. Descriptor decoding can itself add raw-buffer calls, so
+    /// counting every CALL record makes the vectorization assertion depend
+    /// on unrelated descriptor-lowering details.
+    fn dxil_call_count_matching(
+        dxil: &[u8],
+        matches: impl Fn(&str) -> bool,
+    ) -> usize {
+        let mut symbols = std::collections::HashMap::new();
+        dxil_records(dxil, |block, code, ops| {
+            if block == 14 && code == 1 && ops.len() > 1 {
+                let symbol: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                symbols.insert(ops[0], symbol);
+            }
+        });
+        let target_ids: std::collections::HashSet<u64> = symbols
+            .iter()
+            .filter_map(|(&id, symbol)| matches(symbol).then_some(id))
+            .collect();
+        assert!(
+            !target_ids.is_empty(),
+            "matching DXIL function not found; available symbols: {:?}",
+            symbols.values().collect::<Vec<_>>()
+        );
+
+        // Values in function blocks use relative IDs: the encoded callee is
+        // NextValueNo - callee_value_id. Seed NextValueNo at the first call.
+        // The synthetic scalar-load fixture starts with its descriptor handle.
+        let first_callee = symbols
+            .iter()
+            .find_map(|(&id, symbol)| {
+                (symbol == "dx.op.createHandleFromBinding").then_some(id)
+            })
+            .expect("descriptor-handle intrinsic");
+        let mut next_value_id = None;
+        let mut calls = 0usize;
+        dxil_records(dxil, |block, code, ops| {
+            if block != 12 {
+                return;
+            }
+
+            if code == 34 {
+                let Some(encoded_callee) = ops.get(3).copied() else {
+                    return;
+                };
+                let current = *next_value_id.get_or_insert_with(|| {
+                    first_callee
+                        .checked_add(encoded_callee)
+                        .expect("initial DXIL value ID overflow")
+                });
+                let callee = current
+                    .checked_sub(encoded_callee)
+                    .expect("invalid DXIL relative callee ID");
+                if target_ids.contains(&callee) {
+                    calls += 1;
+                }
+
+                // rawBufferStore is void; all other calls in this fixture
+                // produce a function value and advance NextValueNo.
+                let is_void = symbols
+                    .get(&callee)
+                    .is_some_and(|symbol| symbol.contains("rawBufferStore"));
+                if !is_void {
+                    *next_value_id.as_mut().unwrap() = current
+                        .checked_add(1)
+                        .expect("DXIL function value ID overflow");
+                }
+                return;
+            }
+
+            // Count only value-producing instructions. Terminators, stores,
+            // barriers, debug records, declarations and operand bundles do
+            // not enter LLVM's function ValueList.
+            let produces_value = matches!(
+                code,
+                2..=9 | 13 | 16 | 19 | 20 | 23 | 26..=30 | 37 | 38 | 40 | 41 | 43
+                    | 46 | 47 | 50 | 51 | 57 | 58 | 59
+            );
+            if produces_value {
+                if let Some(current) = next_value_id.as_mut() {
+                    *current = current
+                        .checked_add(1)
+                        .expect("DXIL function value ID overflow");
+                }
+            }
+        });
+        calls
+    }
+
+    fn dxil_named_call_count(dxil: &[u8], name: &str) -> usize {
+        dxil_call_count_matching(dxil, |symbol| symbol == name)
+    }
+
+    fn scalar_buffer_load_count(op: u8, count: u8, kind: ResourceType, heap: bool) -> usize {
+        let native = scalar_load_program(op, count, kind, heap);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR build");
+        let dxil = emit_program(&native, &p);
+        let names = dxil_names(&dxil);
+        let store = names
+            .iter()
+            .find(|name| name.contains("rawBufferStore"))
+            .expect("rawBufferStore intrinsic");
+        assert_eq!(dxil_named_call_count(&dxil, store), 1, "{names:?}");
+        // SRV table and resource-heap reads use rawBufferLoad. A table CBV
+        // instead uses cbufferLoadLegacy (the native constant-cache path).
+        // Count the intrinsic selected by this descriptor path; the heap
+        // path intentionally counts only its raw branch, not its CBV fallback.
+        if kind == ResourceType::Cbv && !heap {
+            dxil_call_count_matching(&dxil, |name| name.starts_with("dx.op.cbufferLoadLegacy."))
+        } else {
+            // DXC may choose an integer or floating-point return overload for
+            // equivalent raw loads. Count every overload, not just the first
+            // symbol-table name (rawBufferLoad.i32).
+            dxil_call_count_matching(&dxil, |name| name.starts_with("dx.op.rawBufferLoad."))
+        }
+    }
+
+    #[test]
+    fn consecutive_scalar_buffer_loads_use_backend_specific_paths() {
+        // Table SRVs use vectorized raw-buffer loads (up to four dwords per call).
+        let x1 = scalar_buffer_load_count(0x08, 1, ResourceType::Srv, false);
+        assert_eq!(scalar_buffer_load_count(0x09, 2, ResourceType::Srv, false), x1, "SRV x2");
+        assert_eq!(scalar_buffer_load_count(0x0A, 4, ResourceType::Srv, false), x1, "SRV x4");
+        assert_eq!(scalar_buffer_load_count(0x0B, 8, ResourceType::Srv, false), x1 + 1, "SRV x8");
+        assert_eq!(scalar_buffer_load_count(0x0C, 16, ResourceType::Srv, false), x1 + 3, "SRV x16");
+
+        // CBVs use cbufferLoadLegacy, which returns a whole 16-byte row
+        // (four dwords). The fixture's S30 offset is 16-byte aligned, so
+        // consecutive dwords within a row reuse the same load; only each
+        // additional row increases the intrinsic call count.
+        let cbv_x1 = scalar_buffer_load_count(0x08, 1, ResourceType::Cbv, false);
+        assert!(cbv_x1 > 0, "CBV baseline must emit a constant-buffer read");
+        for (op, count) in [(0x09, 2), (0x0A, 4), (0x0B, 8), (0x0C, 16)] {
+            assert_eq!(
+                scalar_buffer_load_count(op, count, ResourceType::Cbv, false),
+                cbv_x1 + usize::from((count - 1) / 4),
+                "CBV x{count}"
+            );
+        }
+
+        // Resource-heap SRVs retain the same vectorized raw-load path, with a
+        // separately emitted, guarded CBV fallback that is intentionally not counted.
+        let x1 = scalar_buffer_load_count(0x08, 1, ResourceType::Srv, true);
+        assert_eq!(scalar_buffer_load_count(0x09, 2, ResourceType::Srv, true), x1, "heap x2");
+        assert_eq!(scalar_buffer_load_count(0x0A, 4, ResourceType::Srv, true), x1, "heap x4");
+        assert_eq!(scalar_buffer_load_count(0x0B, 8, ResourceType::Srv, true), x1 + 1, "heap x8");
+        assert_eq!(scalar_buffer_load_count(0x0C, 16, ResourceType::Srv, true), x1 + 3, "heap x16");
+    }
+}

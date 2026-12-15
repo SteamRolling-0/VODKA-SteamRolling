@@ -2,6 +2,30 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+fn strip_ansi(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut clean = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'[' {
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+        } else {
+            clean.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(clean).expect("removing ANSI escape sequences preserves UTF-8")
+}
+
 #[path = "../build_support/shader_output.rs"]
 mod shader_output;
 
@@ -89,12 +113,21 @@ fn incomplete_promoted_replacement_falls_back_to_translation() {
             .unwrap();
         let log = String::from_utf8_lossy(&result.stderr);
         assert!(result.status.success(), "{log}");
-        let summary = log.lines().find(|line| line.contains("shader replacements: folder read")).unwrap();
+        // tracing formats field values with ANSI colour on Windows even when
+        // stderr is captured; normalize before checking the stable counters.
+        let plain_log = strip_ansi(&log);
+        let summary = plain_log
+            .lines()
+            .find(|line| line.contains("shader replacements: folder read"))
+            .unwrap();
         if complete {
-            assert!(summary.contains("usable=1 ") && summary.contains("refused=0"), "{log}");
+            assert!(summary.contains("usable=1 ") && summary.contains("refused=0"), "{plain_log}");
         } else {
-            assert!(summary.contains("usable=0 ") && summary.contains("refused=1"), "{log}");
-            assert!(log.contains("VODKA-Setup.exe") && log.contains("vodka-win64.zip"), "{log}");
+            assert!(summary.contains("usable=0 ") && summary.contains("refused=1"), "{plain_log}");
+            assert!(
+                plain_log.contains("VODKA-Setup.exe") && plain_log.contains("vodka-win64.zip"),
+                "{plain_log}"
+            );
         }
     };
     check(false);

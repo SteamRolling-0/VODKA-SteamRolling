@@ -285,6 +285,7 @@ pub(crate) struct Prepared {
     pub raw: ID3D12Resource,
     pub raw_at: u64,
     pub output: ID3D12Resource,
+    output_at: u64,
     output_end: u64,
     _scratch: Arc<Scratch<ID3D12Resource>>,
     pub footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -339,6 +340,7 @@ pub(crate) fn prepare(
         raw,
         raw_at,
         output,
+        output_at,
         output_end: output_at + output_bytes,
         _scratch: scratch,
         footprint,
@@ -483,7 +485,7 @@ unsafe fn record_wave_with<'a, O>(
         ops,
         batch,
         detile,
-        |d| (d.output.as_raw() as usize, d.footprint.Offset, d.output_end),
+        |d| (d.output.as_raw() as usize, d.output_at, d.output_end),
         |command| match command {
             Command::Transition(arenas, before, after) => {
                 let barriers: smallvec::SmallVec<[_; SCRATCH_ARENAS_MAX]> = arenas
@@ -1051,6 +1053,7 @@ mod tests {
                     raw,
                     raw_at: 0,
                     output,
+                    output_at,
                     output_end: output_at + output_bytes as u64,
                     _scratch: scratch,
                     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
@@ -1082,6 +1085,7 @@ mod tests {
                 let previous = Prepared {
                     raw: zeros,
                     output: first,
+                    output_at: first_at,
                     output_end: first_at + output_bytes as u64,
                     _scratch: first_scratch,
                     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {

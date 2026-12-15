@@ -83,7 +83,10 @@ fn inspect_file(file: &File, exe: &Path) -> Result<Option<Entry>> {
             link.GetArguments(&mut args)?;
             link.GetDescription(&mut description)?;
         }
-        if Path::new(&string(&target)) != exe {
+        // GetPath may return a different Windows spelling for the same
+        // executable (for example, a short 8.3 path on CI). Compare file
+        // identity rather than lexical path text so valid links are recognized.
+        if !same_file::is_same_file(Path::new(&string(&target)), exe)? {
             return Ok(None);
         }
         let args = string(&args);

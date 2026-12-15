@@ -403,7 +403,7 @@ pub(crate) fn reserved_desc(desc: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC {
 struct Mapping {
     resource: ID3D12Resource,
     heap: ID3D12Heap,
-    ranges: Vec<(u32, u32)>,
+    ranges: smallvec::SmallVec<[(u32, u32); 8]>,
     tiles: u32,
 }
 // SAFETY: D3D12 objects are free-threaded.
@@ -412,9 +412,91 @@ unsafe impl Send for Mapping {}
 static MAPPINGS: Mutex<Vec<Mapping>> = Mutex::new(Vec::new());
 static MAPPINGS_DUE: AtomicBool = AtomicBool::new(false);
 
+/// Retain ordinary mapping batches between submissions, but discard unusually
+/// large bursts instead of pinning their storage for the whole session.
+const MAPPINGS_SPARE_MAX_BYTES: usize = 256 << 10;
+thread_local! {
+    static MAPPINGS_SPARE: std::cell::RefCell<Vec<Mapping>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_mappings() -> Vec<Mapping> {
+    let spare = MAPPINGS_SPARE.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    std::mem::replace(
+        &mut *MAPPINGS.lock().unwrap_or_else(|e| e.into_inner()),
+        spare,
+    )
+}
+
+fn recycle_mappings(mappings: Vec<Mapping>) {
+    MAPPINGS_SPARE.with(|slot| {
+        recycle_mapping_vec(slot, mappings, MAPPINGS_SPARE_MAX_BYTES);
+    });
+}
+
+fn recycle_mapping_vec<T>(
+    spare: &std::cell::RefCell<Vec<T>>,
+    mut mappings: Vec<T>,
+    max_bytes: usize,
+) {
+    // Release every resource/heap reference and nested range vector at the
+    // same point the old local mapping batch was dropped.
+    mappings.clear();
+    if mappings.capacity().saturating_mul(std::mem::size_of::<T>()) > max_bytes {
+        return;
+    }
+    let mut spare = spare.borrow_mut();
+    if spare.capacity() < mappings.capacity() {
+        *spare = mappings;
+    }
+}
+
+#[cfg(test)]
+mod mapping_scratch_tests {
+    use super::recycle_mapping_vec;
+    use std::cell::RefCell;
+
+    #[test]
+    fn completed_batches_retain_cleared_capacity_without_shrinking() {
+        let spare = RefCell::new(Vec::new());
+        let mut batch = Vec::with_capacity(64);
+        batch.extend(0..32usize);
+        recycle_mapping_vec(&spare, batch, usize::MAX);
+        assert!(spare.borrow().is_empty());
+        assert!(spare.borrow().capacity() >= 64);
+
+        recycle_mapping_vec(&spare, Vec::with_capacity(8), usize::MAX);
+        assert!(spare.borrow().is_empty());
+        assert!(spare.borrow().capacity() >= 64);
+    }
+
+    #[test]
+    fn oversized_batches_are_not_retained() {
+        let spare = RefCell::new(Vec::new());
+        recycle_mapping_vec(&spare, Vec::<u8>::with_capacity(1024), 128);
+        assert!(spare.borrow().is_empty());
+        assert_eq!(spare.borrow().capacity(), 0);
+    }
+}
+
+/// The start and count arrays required by UpdateTileMappings. Most
+/// texture mappings have only a few runs, so keep those arguments inline
+/// and allocate only when a mapping has more than eight runs.
+fn mapping_arrays(
+    ranges: &[(u32, u32)],
+) -> (smallvec::SmallVec<[u32; 8]>, smallvec::SmallVec<[u32; 8]>) {
+    let mut starts = smallvec::SmallVec::<[u32; 8]>::new();
+    let mut counts = smallvec::SmallVec::<[u32; 8]>::new();
+    for &(start, count) in ranges {
+        starts.push(start);
+        counts.push(count);
+    }
+    (starts, counts)
+}
+
 /// The heap tiles `tiles` names, as ranges of tiles next to each other.
-fn ranges(tiles: &[u32]) -> Vec<(u32, u32)> {
-    let mut out: Vec<(u32, u32)> = Vec::new();
+fn ranges(tiles: &[u32]) -> smallvec::SmallVec<[(u32, u32); 8]> {
+    let mut out = smallvec::SmallVec::<[(u32, u32); 8]>::new();
     for &t in tiles {
         match out.last_mut() {
             Some((first, count)) if *first + *count == t => *count += 1,
@@ -452,16 +534,16 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !MAPPINGS_DUE.swap(false, Acquire) {
         return;
     }
-    let mappings = std::mem::take(&mut *MAPPINGS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mappings = take_mappings();
     if mappings.is_empty() {
+        recycle_mappings(mappings);
         return;
     }
     host.tiles_send(false, |queue| {
         for m in &mappings {
             let first = [D3D12_TILED_RESOURCE_COORDINATE::default()];
             let size = [D3D12_TILE_REGION_SIZE { NumTiles: m.tiles, UseBox: false.into(), ..Default::default() }];
-            let starts: Vec<u32> = m.ranges.iter().map(|r| r.0).collect();
-            let counts: Vec<u32> = m.ranges.iter().map(|r| r.1).collect();
+            let (starts, counts) = mapping_arrays(&m.ranges);
             // SAFETY: our queue, a live reserved resource and heap; one
             // region of every tile of the resource, from its first, in the
             // resource's tile order; ranges as many as their arrays, inside
@@ -487,6 +569,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     // waits for both the tile mappings and any earlier graphics flights using
     // those physical tiles before copying into a newly mapped tiled buffer.
     host.geometry_tiles_sent();
+    recycle_mappings(mappings);
 }
 
 enum Why {
@@ -1542,10 +1625,29 @@ mod tiled_layout_tests {
     use super::*;
 
     #[test]
+    fn tile_mapping_arrays_preserve_run_order_and_support_empty_ranges() {
+        let (starts, counts) = mapping_arrays(&[(4, 3), (0, 2), (9, 1)]);
+        assert_eq!(starts.as_slice(), &[4, 0, 9]);
+        assert_eq!(counts.as_slice(), &[3, 2, 1]);
+
+        let (starts, counts) = mapping_arrays(&[]);
+        assert!(starts.is_empty());
+        assert!(counts.is_empty());
+
+        // More than the inline capacity still preserves every run in order.
+        let many: Vec<(u32, u32)> = (0..10).map(|i| (i * 2, i + 1)).collect();
+        let (starts, counts) = mapping_arrays(&many);
+        assert_eq!(starts.as_slice(), &(0..10).map(|i| i * 2).collect::<Vec<_>>());
+        assert_eq!(counts.as_slice(), &(1..=10).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn a_resources_tiles_go_to_the_heap_in_runs() {
-        assert_eq!(ranges(&[4, 5, 6, 0, 1, 9]), vec![(4, 3), (0, 2), (9, 1)]);
-        assert_eq!(ranges(&[]), vec![]);
-        assert_eq!(ranges(&[7, 7]), vec![(7, 1), (7, 1)]);
+        assert_eq!(ranges(&[4, 5, 6, 0, 1, 9]).as_slice(), &[(4, 3), (0, 2), (9, 1)]);
+        assert!(ranges(&[]).is_empty());
+        assert_eq!(ranges(&[7, 7]).as_slice(), &[(7, 1), (7, 1)]);
+        let many: Vec<u32> = (0..20).map(|i| i * 2).collect();
+        assert_eq!(ranges(&many).len(), 20, "large run lists spill beyond inline storage");
     }
 
     #[test]

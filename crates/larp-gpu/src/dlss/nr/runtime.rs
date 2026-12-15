@@ -995,7 +995,11 @@ mod tests {
 
     #[test]
     fn missing_or_tampered_compatibility_gives_f10_guidance() {
-        let root = std::env::temp_dir().join(format!("larp-nr-compat-{}", std::process::id()));
+        // Canonicalize the Windows temp directory first. CI may expose
+        // TEMP through an 8.3 alias (for example RUNNER~1), while the
+        // verifier intentionally compares the opened file's canonical path.
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let root = temp.join(format!("larp-nr-compat-{}", std::process::id()));
         let compat = root.join("dlss-nr-compat");
         std::fs::create_dir_all(&compat).unwrap();
         assert!(matches!(compatibility(&root), Err(MISSING)));
@@ -1007,7 +1011,8 @@ mod tests {
         std::fs::create_dir(&program).unwrap();
         assert!(matches!(compatibility(&program), Err(MISSING)));
         std::fs::remove_dir(program).unwrap();
-        assert!(matches!(compatibility(&root), Err(BAD_HASH)));
+        let tampered = compatibility(&root).err();
+        assert_eq!(tampered, Some(BAD_HASH), "tampered compatibility DLL must fail its pinned SHA-256 check");
         for why in [MISSING, BAD_HASH] {
             let status = super::super::failure_status(why);
             assert!(status.contains("Get Runtimes") && status.len() <= 74);
@@ -1048,7 +1053,14 @@ mod tests {
 
     #[test]
     fn ordinary_local_model_is_pinned_and_still_requires_a_signature() {
-        let root = std::env::temp_dir().join(format!("larp-nr-path-{}", std::process::id()));
+        // Keep the fixture beside the test executable: on some Windows
+        // runners the system temp directory is a compatibility redirect,
+        // which this test correctly rejects as an NGX model location.
+        let root = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!("larp-nr-path-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let path = root.join(RUNTIME);
         std::fs::write(&path, b"unsigned model").unwrap();

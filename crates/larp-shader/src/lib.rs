@@ -77,6 +77,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/loops.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/amd_branches.rs"),
+        // Included in opt.rs; part of the translator and shader-cache identity.
         include_str!("emit/bitcode/opt/guarded.rs"),
         // A single-wave compute group with a divergent loop barrier can need
         // lane pairs even without an entry in the rules by hash.
@@ -141,12 +142,9 @@ pub const SWITCHES: &[&str] = &[
     "LARP_EXEC_CLEANUP",
     "LARP_EXEC_EDGES",
     "LARP_F16_NATIVE",
-    "LARP_FORWARD_RAW_LANES",
-    "LARP_GFX_REG_OPT",
-    "LARP_HALF_INDEX",
+    "LARP_FP16_FULL",
     "LARP_HEAP_FIRST_LANE",
     "LARP_HEAP_NONUNIFORM",
-    "LARP_INPUT_CASTS",
     "LARP_INTERP_HIGH_HALF",
     "LARP_JOINED_TABLES",
     "LARP_LIGHTING_GATES",

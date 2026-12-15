@@ -108,6 +108,7 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+
 /// Keep a contiguous range available for the title's 185 MiB graphics heap
 /// during device creation. Driver cache mappings can otherwise fragment the
 /// low 4 GiB even on a machine with ample RAM (DriifterSelf, LarpCity #736).

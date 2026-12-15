@@ -1,6 +1,4 @@
-# VODKA
-
-**[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
+# VODKA SteamRolling
 
 VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.
 
@@ -219,11 +217,16 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | Variable | Effect |
 | --- | --- |
 | `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
+| `LARP_FP16_FULL=1` | Opt in to native 16-bit shader arithmetic when the selected D3D12 device reports support. Off by default until the title's shader set is validated on the target driver; `=0` explicitly disables it. Fused operations and unsupported modes retain FP32 lowering. |
+| `LARP_PRECISE_TABLE_UAV_WRITES=0` | Disable exact descriptor-table UAV write tracking. Default is automatic when analysis is complete; dynamic, unresolved or incomplete tables retain broad tracking. |
+| `LARP_PRECISE_ROOT_UAV_WRITES=0` | Disable exact root-UAV write-slot tracking. Default is automatic only for complete, non-replaced shader analysis; otherwise broad tracking remains. |
+| `LARP_PRECISE_MEMORY_WRITES=0` | Disable exact static raw-address write ranges. Default is automatic only when every store has a known, in-bounds range; dynamic or unknown stores retain broad fallback. |
 | `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU copies when free system memory drops below 768 MiB. Off by default. Host copies may take more memory and run slower. |
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
 | `LARP_THIN_PRIORITY=normal-unthrottled` | Keep translator threads at normal priority while requesting the same Windows power policy as the default demand mode. Use this to test priority inheritance separately from power throttling. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
-| `LARP_ADAPTIVE_MIP_LIMITS=1` | Experimental. Allow up to four times as many texture requests per frame after two slow frames. Keeps the game's page budget and returns to normal under RAM or VRAM pressure. Off by default. |
+| `LARP_REFUSAL_PARK=1` | Restore timed parking after more than 16 consecutive streamed-pool allocation refusals. The default is to yield the core instead, avoiding a Windows timer-tick stall on the title's frame thread. Runtime-only; does not change caches. |
+| `LARP_OPT_RECORD_PRIORITY=1` | Opt-in, Windows only: raise title command-list recording threads to `THREAD_PRIORITY_HIGHEST`; unset/off leaves title priorities unchanged. Use `ab` for alternating frame-rate-log A/B segments. Per-thread changes take effect at its next list reset, so segments are not perfectly clean. Leave off unless matched measurements show a gain. |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
 | `LARP_LAZY_PIPELINES=1` | Skip replay of the full pipeline list. Compute, bake, cull and previously used graphics pipelines still load at startup. Leave Lazy Pipeline Compilation off for the smoothest first visit to a scene. |
 | `LARP_PIPELINE_BANNER=startup` | Show compilation progress only during startup. The launcher's hide option still takes precedence. |

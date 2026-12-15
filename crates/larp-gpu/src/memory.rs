@@ -571,6 +571,7 @@ pub(crate) fn ready(
     addresses: &[u64],
     constants: &[u32],
     writes: bool,
+    precise_writes: Option<&[(u64, u64)]>,
 ) -> Option<Ready> {
     let mut guard = memory();
     if guard.is_none() {
@@ -601,18 +602,45 @@ pub(crate) fn ready(
             m.name(u64::from(c) << 8);
         }
     }
-    let key = std::ptr::from_ref(heap) as usize;
-    if !m.heaps.contains_key(&key) {
+    // Exact stores can point outside the root view's first 4 MiB window.
+    // Map them before refreshing: existing numbered pages must retain the
+    // same read-before-write freshness guarantees as the conservative path.
+    // If any exact page cannot be represented (non-title memory, directory
+    // limit, or no copy number), fall back to the established broad path.
+    let mut precise_mapped = true;
+    if let Some(ranges) = precise_writes {
+        'ranges: for &(start, end) in ranges {
+            let mut at = start;
+            while at < end {
+                let page = at / PAGE;
+                if page >= u64::from(MEMORY_PAGES) - 1 || m.map(at).is_err() {
+                    precise_mapped = false;
+                    break 'ranges;
+                }
+                let Some(page_end) = page.checked_add(1).and_then(|p| p.checked_mul(PAGE)) else {
+                    precise_mapped = false;
+                    break 'ranges;
+                };
+                if page_end <= at {
+                    precise_mapped = false;
+                    break 'ranges;
+                }
+                at = end.min(page_end);
+            }
+        }
+    }
+    let precise_writes = if precise_mapped { precise_writes } else { None };
+    let heap_key = std::ptr::from_ref(heap) as usize;
+    if !m.heaps.contains_key(&heap_key) {
         // Held for the heap's life: not given back with a list's slots.
         let base = heap.dynamic(COPIES + 1)?;
         heap.null_raw_uav_at(base);
-        m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
+        m.heaps.insert(heap_key, HeapRun { base, shown: Vec::new(), handed: 0 });
     }
+    // Publish slots for any exact-write pages just mapped above.
     let (handed, copies) = (m.handed, &m.copies);
-    let run = m.heaps.get_mut(&key)?;
+    let run = m.heaps.get_mut(&heap_key)?;
     if run.handed != handed {
-        // Slots of numbers handed out (or given back) since: the copy that
-        // has the number now, or the null view.
         run.shown.resize(copies.len(), 0);
         for (n, c) in copies.iter().enumerate() {
             let id = c.as_ref().map_or(0, |c| c.id);
@@ -655,7 +683,7 @@ pub(crate) fn ready(
     // copy) reads it as it stands; the copy is brought up to date again once
     // something names it.
     let key = |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
-    let looks = [(0, 2, true), (1, 3, writes)];
+    let looks = [(0, 2, true), (1, 3, writes && precise_writes.is_none())];
     let now = m.now;
     for (epoch, each, wanted) in looks {
         if !wanted || !list.first_use(key(epoch, m.handed)) {
@@ -690,6 +718,33 @@ pub(crate) fn ready(
                 crate::bufobj::directory_declared();
             } else {
                 c.shadow.gpu_writes(list, start, len);
+            }
+        }
+    }
+    // Precise ranges are processed on every dispatch: a command list may
+    // contain several dispatches with different root descriptor addresses.
+    if let Some(ranges) = precise_writes {
+        for &(start, end) in ranges {
+            let mut at = start;
+            while at < end {
+                let page = at / PAGE;
+                let page_end = ((page + 1) * PAGE).min(end);
+                let n = m.entry(page).0;
+                if n != 0
+                    && let Some(Some(c)) = m.copies.get(n as usize - 1)
+                {
+                    let (copy_start, copy_len) = c.span();
+                    let from = at.max(copy_start);
+                    let to = page_end.min(copy_start.saturating_add(copy_len));
+                    if from < to {
+                        if c.shadow.uploaded() {
+                            crate::bufobj::directory_declared();
+                        } else {
+                            c.shadow.gpu_writes(list, from, to - from);
+                        }
+                    }
+                }
+                at = page_end;
             }
         }
     }

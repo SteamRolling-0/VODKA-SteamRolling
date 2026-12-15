@@ -439,10 +439,10 @@ pub(crate) fn forget(resource: usize) {
     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
 }
 
-/// Non-consuming check of the work in [`written`] for send-as-prepared
-/// (adapted from CUWF, vodka #1048). Registration publishes the buffer and
-/// any first copy together under KEPT. A later registration is still picked
-/// up by [`written`], which alone drains the pending copies.
+/// Non-consuming check of the work in [`written`] for send-as-prepared.
+/// Registration publishes the buffer and any first copy together under KEPT;
+/// a later registration is still picked up by `written`, which alone drains
+/// the pending copies.
 pub(crate) fn will_copy(writes: &[usize]) -> bool {
     let kepts = kept();
     copies_written(writes, &kepts.by_resource, !kepts.first.is_empty())
@@ -783,7 +783,7 @@ pub(super) fn report(frames: f64) {
 }
 
 #[cfg(test)]
-mod tests {
+mod readback_order_tests {
     use super::*;
 
     #[test]
