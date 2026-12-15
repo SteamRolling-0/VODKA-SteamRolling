@@ -49,7 +49,7 @@ Use these counters for the first controlled A/B captures. Only add instrumentati
 
 1. Keep one source of truth for title-memory writes, aliases, and GPU-write flights; do not create a parallel dirty tracker.
 2. Treat pool access labels as hints only. Allocation-specific behavior must be classified at the resource/range level before changing placement.
-3. Use GPU_UPLOAD/direct mapped memory only when the device reports support, a valid DXGI card-memory budget sample exists and allows the rounded allocation, and the existing write-combining, fence, and submission-cut rules are satisfied. Missing budget telemetry disables the optional mapped path and retains the ordinary fallback.
+3. For the two new opt-in direct-write GPU_UPLOAD routes (uploaded buffer objects and the fed heap), require device support, a valid DXGI card-memory budget sample with enough room for the allocation, and the existing write-combining, fence, and submission-cut rules; missing budget telemetry keeps those routes on their ordinary fallbacks. The pre-existing mapped shadow-window path remains governed by `may_place` and its separate 4 GiB window cap; do not broaden or retune that established path without profiling.
 4. Preserve fallback paths for unsupported drivers, low BAR capacity, allocation failure, and memory pressure.
 5. Never read back write-combined GPU memory over PCIe merely for diagnostics.
 6. Keep card-budget accounting and reclamation conservative; never trade correctness or stability for a speculative placement win.
