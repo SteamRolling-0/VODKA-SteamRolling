@@ -4919,6 +4919,131 @@ pub(crate) type FastHash = std::hash::BuildHasherDefault<crate::descriptor::stag
 pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
 pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
 
+/// A set for the common small upload batches. It keeps up to N keys inline
+/// and switches to the existing fast-hashed set only when the batch grows.
+pub(crate) struct InlineSet<T> {
+    inline: smallvec::SmallVec<[T; 8]>,
+    overflow: Option<FastSet<T>>,
+}
+
+impl<T> Default for InlineSet<T> {
+    fn default() -> Self {
+        Self { inline: smallvec::SmallVec::new(), overflow: None }
+    }
+}
+
+impl<T: Copy + Eq + std::hash::Hash> InlineSet<T> {
+    pub(crate) fn insert(&mut self, value: T) -> bool {
+        if let Some(set) = self.overflow.as_mut() {
+            return set.insert(value);
+        }
+        if self.inline.contains(&value) {
+            return false;
+        }
+        if self.inline.len() < 8 {
+            self.inline.push(value);
+            return true;
+        }
+
+        let mut set = FastSet::default();
+        set.extend(self.inline.iter().copied());
+        let inserted = set.insert(value);
+        self.overflow = Some(set);
+        inserted
+    }
+}
+
+/// An index for the common small mip batches. The small linear case avoids
+/// allocating a hash table; larger batches promote to the existing fast map.
+pub(crate) struct InlineMap<K, V> {
+    inline: smallvec::SmallVec<[(K, V); 8]>,
+    overflow: Option<FastMap<K, V>>,
+}
+
+impl<K, V> Default for InlineMap<K, V> {
+    fn default() -> Self {
+        Self { inline: smallvec::SmallVec::new(), overflow: None }
+    }
+}
+
+impl<K: Copy + Eq + std::hash::Hash, V: Copy> InlineMap<K, V> {
+    pub(crate) fn get(&self, key: &K) -> Option<&V> {
+        if let Some(map) = &self.overflow {
+            return map.get(key);
+        }
+        self.inline.iter().find_map(|(stored, value)| (stored == key).then_some(value))
+    }
+
+    pub(crate) fn insert(&mut self, key: K, value: V) {
+        if let Some(map) = self.overflow.as_mut() {
+            map.insert(key, value);
+            return;
+        }
+        if let Some((_, stored)) = self.inline.iter_mut().find(|(stored, _)| *stored == key) {
+            *stored = value;
+            return;
+        }
+        if self.inline.len() < 8 {
+            self.inline.push((key, value));
+            return;
+        }
+
+        let mut map = FastMap::default();
+        map.extend(self.inline.iter().copied());
+        map.insert(key, value);
+        self.overflow = Some(map);
+    }
+}
+
+#[cfg(test)]
+mod inline_map_tests {
+    use super::InlineMap;
+
+    #[test]
+    fn small_index_stays_inline_and_promotes_without_changing_lookup() {
+        let mut index = InlineMap::<usize, usize>::default();
+        for key in 0..8 {
+            index.insert(key, key * 10);
+        }
+        assert!(index.overflow.is_none());
+        assert_eq!(index.get(&5), Some(&50));
+
+        index.insert(5, 55);
+        assert_eq!(index.get(&5), Some(&55));
+
+        index.insert(8, 80);
+        assert!(index.overflow.is_some());
+        assert_eq!(index.get(&0), Some(&0));
+        assert_eq!(index.get(&5), Some(&55));
+        assert_eq!(index.get(&8), Some(&80));
+        assert_eq!(index.get(&9), None);
+
+        index.insert(5, 500);
+        assert_eq!(index.get(&5), Some(&500));
+    }
+}
+
+#[cfg(test)]
+mod inline_set_tests {
+    use super::InlineSet;
+
+    #[test]
+    fn small_batches_stay_inline_and_large_batches_preserve_set_semantics() {
+        let mut seen = InlineSet::<usize>::default();
+        for value in [10, 20, 30, 40, 50, 60, 70, 80] {
+            assert!(seen.insert(value));
+        }
+        assert!(seen.overflow.is_none(), "eight entries remain inline");
+        assert!(!seen.insert(10), "duplicates are rejected while inline");
+
+        assert!(seen.insert(90), "the ninth entry promotes to the hashed set");
+        assert!(seen.overflow.is_some());
+        assert!(!seen.insert(20), "existing values stay deduplicated after promotion");
+        assert!(seen.insert(100));
+    }
+}
+
+
 /// Emptied for the next use, with its capacity kept up to [`KEEP_BYTES`].
 /// The elements are dropped in the same order either way.
 pub(crate) trait Reuse {
