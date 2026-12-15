@@ -242,8 +242,9 @@ impl Object {
         self.left.load(Relaxed) == 0 && crate::hostmem::Access::CpuWriteGpuRead.permits_gpu_upload_heap()
     }
 
-    /// Keeps the object in its uploaded class while a direct mapped write
-    /// is committed. `leave` takes the same lock before changing `left`.
+    /// Keeps the object in its uploaded class while a direct mapped operation
+    /// (allocation or write) is committed. `leave` takes the same lock before
+    /// changing `left`.
     pub(crate) fn direct_upload_lock(&self) -> Option<MutexGuard<'_, ()>> {
         let guard = self.direct_access.lock().unwrap_or_else(|e| e.into_inner());
         self.direct_upload_eligible().then_some(guard)
@@ -1187,6 +1188,42 @@ mod access_tests {
 
         drop(guard);
         assert!(object.mark_left_guarded(Leave::ShaderWrites));
+        assert!(!object.direct_upload_eligible());
+    }
+
+    #[test]
+    fn enabled_class_exit_waits_for_an_in_flight_mapped_operation() {
+        use std::sync::{mpsc, Arc};
+        use std::thread;
+        use std::time::Duration;
+
+        let mut object = Object::new(0x9800, 0x200, 0, 0, Heap::WcHeap, false, false);
+        Arc::get_mut(&mut object).expect("the new object has one owner").direct_enabled = true;
+        let mapped_operation = object.direct_upload_lock().expect("object starts eligible");
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let exiting_object = Arc::clone(&object);
+        let exiting = thread::spawn(move || {
+            started_tx.send(()).expect("the test receiver remains alive");
+            let changed = exiting_object.mark_left_guarded(Leave::ShaderWrites);
+            finished_tx.send(changed).expect("the test receiver remains alive");
+        });
+
+        started_rx.recv_timeout(Duration::from_secs(2)).expect("exit worker should start");
+        assert!(
+            finished_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "class exit must wait while a mapped operation owns the eligibility lock"
+        );
+
+        drop(mapped_operation);
+        assert_eq!(
+            finished_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(true),
+            "class exit should proceed after the mapped operation releases the lock"
+        );
+        exiting.join().expect("class-exit thread should finish");
+        assert_eq!(object.access(), Access::Mixed);
         assert!(!object.direct_upload_eligible());
     }
 
