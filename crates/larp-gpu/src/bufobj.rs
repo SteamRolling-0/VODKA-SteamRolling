@@ -1218,26 +1218,25 @@ mod access_tests {
             });
 
             start.wait();
-            let writer_saw_eligible = writer.join().expect("writer thread should finish");
+            let writer_result = writer.join().expect("writer thread should finish");
             assert!(exiting.join().expect("class-exit thread should finish"));
             assert!(!object.direct_upload_eligible());
             assert!(object.direct_upload_lock().is_none());
 
-            // If the writer acquired the guard, eligibility must have been
-            // true while that guard was held. If the exit won, it must have
-            // observed the already-left object and returned no guard.
-            assert!(
-                writer_saw_eligible,
+            // Both orderings are valid: Some(true) means the writer held the
+            // guard before the exit; None means the exit won first. Some(false)
+            // would mean a stale mapped-write guard escaped the mutex.
+            assert_ne!(
+                writer_result,
+                Some(false),
                 "a mapped-write guard must never be returned for a transitioned object"
             );
         }
     }
 
-    fn object_direct_lock_result(object: &Object) -> bool {
-        let Some(_guard) = object.direct_upload_lock() else {
-            return false;
-        };
-        object.direct_upload_eligible()
+    fn object_direct_lock_result(object: &Object) -> Option<bool> {
+        let _guard = object.direct_upload_lock()?;
+        Some(object.direct_upload_eligible())
     }
 
     #[test]
