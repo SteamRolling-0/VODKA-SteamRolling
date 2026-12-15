@@ -256,12 +256,6 @@ pub(crate) fn mirror_now(handle: u64) {
 /// the next view made on any thread.
 pub fn view_slot_freeing(handle: u64) {
     crate::texevents::slot_freed(handle);
-    if crate::slotfree::active()
-        && let Some((heap, index)) = shader_slot(handle)
-        && let Some(Some(host)) = heap.host.get()
-    {
-        host.buffer_slot_freeing(index);
-    }
 }
 
 /// The title gave the view slot at `handle` back to its pool of single
@@ -278,7 +272,8 @@ pub fn view_slot_freed(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {
-        host.buffer_slot_freed(index);
+        let held = host.amd && crate::slotfree::active();
+        host.buffer_slot_freed(index, held);
     }
 }
 
@@ -298,11 +293,9 @@ pub fn view_slot_freed(handle: u64) {
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
+        && (host.amd || host.keeps(index))
     {
-        host.buffer_slot_returning(index);
-        if host.amd || host.keeps(index) {
-            mirror_now(handle);
-        }
+        mirror_now(handle);
     }
 }
 

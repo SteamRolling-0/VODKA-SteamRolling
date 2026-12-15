@@ -793,6 +793,7 @@ pub(super) fn pipeline(
     };
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
+    crate::drivercache::uncached_pipeline_created();
     crate::host::trail(|| {
         format!(
             "pipeline blobs: made {} in {:.1} ms ({found})",

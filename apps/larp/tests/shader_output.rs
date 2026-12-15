@@ -2,6 +2,30 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+fn strip_ansi(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut clean = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'[' {
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+        } else {
+            clean.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(clean).expect("removing ANSI escape sequences preserves UTF-8")
+}
+
 #[path = "../build_support/shader_output.rs"]
 mod shader_output;
 
@@ -55,7 +79,7 @@ fn cargo_binary_finds_compiled_replacements_without_an_override() {
         let path = entry.unwrap().path();
         let name = match path.extension().and_then(|ext| ext.to_str()) {
             Some("hlsl") => path.with_extension("dxil"),
-            Some("views" | "interface") => path,
+            Some("views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs") => path,
             _ => continue,
         };
         let file = name.file_name().unwrap();
@@ -63,4 +87,60 @@ fn cargo_binary_finds_compiled_replacements_without_an_override() {
         let expected = fs::read(compiled.join(file)).unwrap();
         assert!(!actual.is_empty() && actual == expected, "{file:?}");
     }
+}
+
+#[test]
+fn incomplete_promoted_replacement_falls_back_to_translation() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = root.join("../../target/shader-replace");
+    let dir = std::env::temp_dir().join(format!("vodka-promotions-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let name = "2dc364df5d3278b8.compute.dxil";
+    let shader = dir.join(name);
+    fs::copy(source.join(name), &shader).unwrap();
+
+    // The loader reads its folder once per process. Exercise the same compiled
+    // shader with an old updater's file set, then each partial and complete set.
+    let check = |complete: bool| {
+        let result = Command::new(env!("CARGO_BIN_EXE_vodka"))
+            .env("LARP_SHADER_REPLACE", &dir)
+            .env("LARP_LOG", "info")
+            .env("NO_COLOR", "1")
+            .env_remove("LARP_LOG_FILE")
+            .arg("translate")
+            .arg(root.join("tests"))
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{log}");
+        // tracing formats field values with ANSI colour on Windows even when
+        // stderr is captured; normalize before checking the stable counters.
+        let plain_log = strip_ansi(&log);
+        let summary = plain_log
+            .lines()
+            .find(|line| line.contains("shader replacements: folder read"))
+            .unwrap();
+        if complete {
+            assert!(summary.contains("usable=1 ") && summary.contains("refused=0"), "{plain_log}");
+        } else {
+            assert!(summary.contains("usable=0 ") && summary.contains("refused=1"), "{plain_log}");
+            assert!(
+                plain_log.contains("VODKA-Setup.exe") && plain_log.contains("vodka-win64.zip"),
+                "{plain_log}"
+            );
+        }
+    };
+    check(false);
+    let sidecars = ["cbvs", "srvs", "tsrvs", "tuavs"];
+    for ext in sidecars {
+        fs::copy(source.join(name).with_extension(ext), shader.with_extension(ext)).unwrap();
+    }
+    for ext in sidecars {
+        let path = shader.with_extension(ext);
+        fs::remove_file(&path).unwrap();
+        check(false);
+        fs::copy(source.join(name).with_extension(ext), path).unwrap();
+    }
+    check(true);
+    fs::remove_dir_all(dir).unwrap();
 }

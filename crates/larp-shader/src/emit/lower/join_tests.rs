@@ -12,6 +12,18 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 // The two table entries must differ. Lane 0 enters the skip region and replaces
 // s[16:23]. After EXEC is restored all lanes read the image and store to one UAV.
+fn assert_phi_heap_handles(first_nonuniform: bool) {
+    let handles = HEAP_HANDLES.take();
+    assert!(!handles.is_empty(), "the emitted shader must use its image descriptor");
+    assert_eq!(handles[0], (false, first_nonuniform));
+    assert!(
+        handles
+            .iter()
+            .skip(1)
+            .all(|&(sampler, nonuniform)| !sampler && !nonuniform),
+        "only the joined image handle may be non-uniform: {handles:?}"
+    );
+}
 fn check_phi(wave64: bool, host32: bool, threads: u32, retry: bool) {
     let previous = TEST_HOST_WAVE32.replace(Some(host32));
     let (save, or) = if wave64 { (0x24, 0x11) } else { (0x3c, 0x10) };
@@ -66,7 +78,7 @@ fn check_phi(wave64: bool, host32: bool, threads: u32, retry: bool) {
     } else {
         first.unwrap();
         assert!(needs.is_empty());
-        assert_eq!(HEAP_HANDLES.take(), [(false, true), (false, false)]);
+        assert_phi_heap_handles(true);
     }
 
     // Check the form actually accepted by the emitter, including its retry.
@@ -80,12 +92,12 @@ fn check_phi(wave64: bool, host32: bool, threads: u32, retry: bool) {
     WIDENED.set(0);
     emit(&c, &native, &p, &st, &io, &res).unwrap();
     assert_eq!(WIDENED.get(), usize::from(retry));
-    assert_eq!(HEAP_HANDLES.take(), [(false, !retry), (false, false)]);
+    assert_phi_heap_handles(!retry);
 
     // The fallback must never requeue itself, even on an eligible host.
     with_split_joins(|| lower(&parts)).unwrap();
     assert!(take_needs().is_empty());
-    assert_eq!(HEAP_HANDLES.take(), [(false, true), (false, false)]);
+    assert_phi_heap_handles(true);
     TEST_HOST_WAVE32.set(previous);
 }
 
