@@ -172,7 +172,7 @@ impl Access {
 
     /// Direct mapped uploads are only a valid candidate for resources whose
     /// current data flow is CPU-produced and GPU-consumed.
-    pub(crate) fn permits_direct_upload(self) -> bool {
+    pub(crate) fn permits_gpu_upload_heap(self) -> bool {
         matches!(self, Self::CpuWriteGpuRead)
     }
 }
@@ -572,10 +572,10 @@ mod access_tests {
 
     #[test]
     fn only_cpu_produced_gpu_consumed_resources_allow_direct_uploads() {
-        assert!(Access::CpuWriteGpuRead.permits_direct_upload());
-        assert!(!Access::GpuReadMostly.permits_direct_upload());
-        assert!(!Access::GpuWriteCpuRead.permits_direct_upload());
-        assert!(!Access::Mixed.permits_direct_upload());
+        assert!(Access::CpuWriteGpuRead.permits_gpu_upload_heap());
+        assert!(!Access::GpuReadMostly.permits_gpu_upload_heap());
+        assert!(!Access::GpuWriteCpuRead.permits_gpu_upload_heap());
+        assert!(!Access::Mixed.permits_gpu_upload_heap());
     }
 
     #[test]
