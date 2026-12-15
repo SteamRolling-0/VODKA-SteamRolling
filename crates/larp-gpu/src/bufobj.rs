@@ -229,6 +229,12 @@ impl Object {
         }
     }
 
+    /// Direct GPU_UPLOAD is eligible only while this object is still in the
+    /// uploaded class. A mapped shadow can outlive the class transition.
+    pub(crate) fn direct_upload_eligible(&self) -> bool {
+        self.in_class() && self.access().permits_gpu_upload_heap()
+    }
+
     /// Whether a write lock on it is open now.
     pub(crate) fn lock_open(&self) -> bool {
         self.open.load(Relaxed) > 0
@@ -1160,18 +1166,19 @@ mod access_tests {
         {
             let object = Object::new(0x1000 + i * 0x1000, 0x200, 0, 0, Heap::WcHeap, false, false);
             assert_eq!(object.access(), Access::CpuWriteGpuRead);
-            assert!(object.access().permits_gpu_upload_heap());
+            assert!(object.direct_upload_eligible());
 
             // Exercise the real first-exit transition. Once mirrored, a later
             // read lock must not reclassify the original uploaded object.
             object.leave(reason);
             assert_eq!(object.access(), expected, "first exit: {reason:?}");
             assert!(
-                !object.access().permits_gpu_upload_heap(),
+                !object.direct_upload_eligible(),
                 "first exit: {reason:?} must not stay eligible for direct upload"
             );
             object.leave(Leave::ReadLock);
             assert_eq!(object.access(), expected, "later read after {reason:?}");
+            assert!(!object.direct_upload_eligible(), "later read after {reason:?}");
         }
     }
 }
