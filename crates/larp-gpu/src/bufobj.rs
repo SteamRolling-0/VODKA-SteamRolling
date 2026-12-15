@@ -1152,7 +1152,7 @@ mod access_tests {
 
         // Exercise each lifecycle state directly so the test does not mutate
         // descriptor registries or require a live D3D12 device.
-        assert!(object.access().permits_direct_upload());
+        assert!(object.access().permits_gpu_upload_heap());
 
         for (reason, expected) in [
             (Leave::ReadLock, Access::GpuWriteCpuRead),
@@ -1163,7 +1163,7 @@ mod access_tests {
             object.left.store(reason as u8, Relaxed);
             assert_eq!(object.access(), expected, "{reason:?}");
             assert!(
-                !object.access().permits_direct_upload(),
+                !object.access().permits_gpu_upload_heap(),
                 "{reason:?} must not stay eligible for a direct CPU upload"
             );
         }
