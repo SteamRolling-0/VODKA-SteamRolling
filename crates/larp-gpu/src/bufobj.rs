@@ -1206,7 +1206,7 @@ mod access_tests {
         let exiting_object = Arc::clone(&object);
         let exiting = thread::spawn(move || {
             started_tx.send(()).expect("the test receiver remains alive");
-            let changed = exiting_object.mark_left_guarded(Leave::ShaderWrites);
+            let changed = exiting_object.mark_left(Leave::ShaderWrites);
             finished_tx.send(changed).expect("the test receiver remains alive");
         });
 
