@@ -979,6 +979,20 @@ pub(crate) fn report(frames: f64) {
         }
         v
     };
+    let access = {
+        let map = objects();
+        let mut counts = [[0u64; 2]; 3];
+        for object in map.values() {
+            let class = match object.access() {
+                crate::hostmem::Access::CpuWriteGpuRead => 0,
+                crate::hostmem::Access::GpuWriteCpuRead => 1,
+                crate::hostmem::Access::GpuReadMostly | crate::hostmem::Access::Mixed => 2,
+            };
+            counts[class][0] += 1;
+            counts[class][1] += object.len as u64;
+        }
+        counts
+    };
     let [copies, copy_bytes] = crate::shadow::uploaded_copies();
     tracing::debug!(
         "  buffer objects: now {alive} in the class ({:.1} MB), {used} of them used, {copies} \
@@ -1003,6 +1017,16 @@ pub(crate) fn report(frames: f64) {
         per(RELEASED),
         ever[STALE],
         ever[OVERLAID],
+    );
+    tracing::debug!(
+        "  buffer objects, resource access (registered count, MB): CPU-write/GPU-read {} ({:.2}), \
+         GPU-write/CPU-read {} ({:.2}), mixed {} ({:.2})",
+        access[0][0],
+        access[0][1] as f64 / 1e6,
+        access[1][0],
+        access[1][1] as f64 / 1e6,
+        access[2][0],
+        access[2][1] as f64 / 1e6,
     );
     let (borrowed, borrowed_bytes) = {
         let map = objects();
