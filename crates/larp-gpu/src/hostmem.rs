@@ -585,8 +585,10 @@ mod access_tests {
         use windows::Win32::Graphics::Direct3D12::*;
 
         let card = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let gpu_upload = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
         let pc = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
         assert_eq!(place_of(&card), Place::Card);
+        assert_eq!(place_of(&gpu_upload), Place::Card);
         assert_eq!(place_of(&pc), Place::Pc);
         assert_eq!(Pool::FedHeap.access(), Access::Mixed);
     }
