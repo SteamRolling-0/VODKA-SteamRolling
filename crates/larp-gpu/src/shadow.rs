@@ -2080,12 +2080,20 @@ pub(crate) fn let_go_idle() {
                 // An off-grid descriptor can keep just an alias alive.
                 && s.lines.as_ref().is_none_or(|lines| {
                     lines.made.try_lock().is_ok_and(|made| {
-                        made.iter().all(|(_, alias)| crate::host::references(alias) == 1)
+                        aliases_unreferenced(&made, crate::host::references)
                     })
                 })
         },
         retire_idle,
     );
+}
+
+/// Whether every alias resource is held only by its owning window.
+fn aliases_unreferenced<T>(
+    aliases: &[(u64, T)],
+    mut references: impl FnMut(&T) -> u32,
+) -> bool {
+    aliases.iter().all(|(_, alias)| references(alias) == 1)
 }
 
 // Adapted from ExzoTikStyle's LarpCity #6291, based on ZerefDragnee1l's #3987.
@@ -6354,6 +6362,20 @@ mod idle_sweep_tests {
             );
             assert_eq!(retired, [Arc::new(4), Arc::new(20)]);
         }
+    }
+
+    #[test]
+    fn an_external_alias_reference_prevents_window_retirement() {
+        let aliases = vec![(1, Arc::new(10u8)), (2, Arc::new(20u8))];
+        assert!(super::aliases_unreferenced(&aliases, Arc::strong_count));
+
+        // A descriptor slot or an in-flight list can keep an off-grid alias
+        // alive independently of the parent window's main buffer.
+        let descriptor_hold = aliases[1].1.clone();
+        assert!(!super::aliases_unreferenced(&aliases, Arc::strong_count));
+
+        drop(descriptor_hold);
+        assert!(super::aliases_unreferenced(&aliases, Arc::strong_count));
     }
 
     #[test]
