@@ -218,9 +218,9 @@ impl Object {
         self.left.load(Relaxed) == 0
     }
 
-    /// The resource-level access pattern while this object is tracked as an
-    /// uploaded object. GPU-produced data consumed by the CPU is classified
-    /// explicitly; uncertain copy/layer destinations remain mixed.
+    /// Access inferred from the first transition out of the uploaded-object
+    /// class. A first read lock proves GPU-produced data is consumed by the
+    /// CPU; other first exit reasons remain mixed. The class exit is sticky.
     pub(crate) fn access(&self) -> crate::hostmem::Access {
         match self.left.load(Relaxed) {
             0 => crate::hostmem::Access::CpuWriteGpuRead,
