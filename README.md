@@ -67,6 +67,10 @@ $env:LARP_FRAME_RATE = '60'
 
 Run `.\vodka.exe config` to see the active data and cache paths. On Windows they default to `%LOCALAPPDATA%\larp\data` and `%LOCALAPPDATA%\larp\cache`. If a `data` or `cache` folder already exists beside `vodka.exe`, as in a portable installation, that folder is used instead, and the launcher picks it up on first run too. Set `LARP_DATA_DIR` and `LARP_CACHE_DIR` to use other locations outside the source checkout.
 
+### DLSS 5 Neural Rendering
+
+Neural Rendering is experimental and off by default. It requires native Windows, an active upscaler and a current NVIDIA driver. Use **Get Runtimes** to install the model. GeForce RTX 50 and recognized RTX PRO Blackwell workstation and laptop GPUs require a signed NVIDIA model and confirmation from NGX. GeForce RTX 20/30/40 and recognized RTX A-series and RTX Ada workstation and laptop GPUs prefer the signed model and can use the SHA-256-verified openNR fallback with driver 610.88 or newer. A model number alone, such as RTX 5000, does not identify the architecture.
+
 ### Native DLSS Frame Generation on RTX 20/30/40/50 (Built-in MFG-Unlocker)
 
 On NVIDIA RTX GPUs (including RTX 20/30/40 series), the launcher integrates [Universal MFG-Unlocker v1.7.3](https://github.com/dashdogy/MFG-Unlocker) directly alongside NVIDIA Streamline so you get **native DLSS Frame Generation (2×–4×) + NVIDIA Reflex** with much higher visual quality than FSR Frame Generation:
@@ -219,6 +223,7 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_PRECISE_MEMORY_WRITES=0` | Disable exact static raw-address write ranges. Default is automatic only when every store has a known, in-bounds range; dynamic or unknown stores retain broad fallback. |
 | `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU copies when free system memory drops below 768 MiB. Off by default. Host copies may take more memory and run slower. |
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
+| `LARP_THIN_PRIORITY=normal-unthrottled` | Keep translator threads at normal priority while requesting the same Windows power policy as the default demand mode. Use this to test priority inheritance separately from power throttling. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
 | `LARP_REFUSAL_PARK=1` | Restore timed parking after more than 16 consecutive streamed-pool allocation refusals. The default is to yield the core instead, avoiding a Windows timer-tick stall on the title's frame thread. Runtime-only; does not change caches. |
 | `LARP_OPT_RECORD_PRIORITY=1` | Opt-in, Windows only: raise title command-list recording threads to `THREAD_PRIORITY_HIGHEST`; unset/off leaves title priorities unchanged. Use `ab` for alternating frame-rate-log A/B segments. Per-thread changes take effect at its next list reset, so segments are not perfectly clean. Leave off unless matched measurements show a gain. |
