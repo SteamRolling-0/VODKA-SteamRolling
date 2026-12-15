@@ -218,6 +218,17 @@ impl Object {
         self.left.load(Relaxed) == 0
     }
 
+    /// The resource-level access pattern while this object is tracked as an
+    /// uploaded object. Once it leaves the class, later uses are mirrored and
+    /// its access pattern is no longer safely described as CPU-write/GPU-read.
+    pub(crate) fn access(&self) -> crate::hostmem::Access {
+        if self.in_class() {
+            crate::hostmem::Access::CpuWriteGpuRead
+        } else {
+            crate::hostmem::Access::Mixed
+        }
+    }
+
     /// Whether a write lock on it is open now.
     pub(crate) fn lock_open(&self) -> bool {
         self.open.load(Relaxed) > 0
@@ -1101,4 +1112,23 @@ pub(crate) fn report(frames: f64) {
         ever[CHANGED],
         ever[UNREADABLE],
     );
+}
+
+
+#[cfg(test)]
+mod access_tests {
+    use super::{Heap, Leave, Object};
+    use crate::hostmem::Access;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    #[test]
+    fn uploaded_object_access_becomes_mixed_after_leaving_its_class() {
+        let object = Object::new(0x1000, 0x200, 0, 0, Heap::WcHeap, false, false);
+        assert_eq!(object.access(), Access::CpuWriteGpuRead);
+
+        // A GPU write changes the copy's data flow. Exercise the lifecycle
+        // state directly so the test does not mutate descriptor registries.
+        object.left.store(Leave::ShaderWrites as u8, Relaxed);
+        assert_eq!(object.access(), Access::Mixed);
+    }
 }
