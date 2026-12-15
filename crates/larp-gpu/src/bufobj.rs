@@ -56,7 +56,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 /// Every creation seen in the two heaps and the misses named by them.
 #[cfg(feature = "diagnostics")]
@@ -158,6 +158,8 @@ pub(crate) struct Object {
     heap: Heap,
     /// 0 while in the class, else the [`Leave`] it left by.
     left: AtomicU8,
+    /// Serializes direct mapped writes with the transition out of this class.
+    direct_access: Mutex<()>,
     /// Write locks open on it now.
     open: AtomicU32,
     /// Lock openings, closes and uploads so far (the check's generation).
@@ -201,6 +203,7 @@ impl Object {
             mem_flags,
             heap,
             left: AtomicU8::new(0),
+            direct_access: Mutex::new(()),
             open: AtomicU32::new(0),
             events: AtomicU64::new(0),
             by_api,
@@ -233,12 +236,14 @@ impl Object {
     /// Direct GPU_UPLOAD is eligible only while this object is still in the
     /// uploaded class. A mapped shadow can outlive the class transition.
     pub(crate) fn direct_upload_eligible(&self) -> bool {
-        // One atomic observation is the eligibility decision. A later class
-        // exit invalidates subsequent direct-write decisions at their own gate.
-        match self.left.load(Relaxed) {
-            0 => crate::hostmem::Access::CpuWriteGpuRead.permits_gpu_upload_heap(),
-            _ => false,
-        }
+        self.left.load(Relaxed) == 0 && crate::hostmem::Access::CpuWriteGpuRead.permits_gpu_upload_heap()
+    }
+
+    /// Keeps the object in its uploaded class while a direct mapped write
+    /// is committed. `leave` takes the same lock before changing `left`.
+    pub(crate) fn direct_upload_lock(&self) -> Option<MutexGuard<'_, ()>> {
+        let guard = self.direct_access.lock().unwrap_or_else(|e| e.into_inner());
+        self.direct_upload_eligible().then_some(guard)
     }
 
     /// Whether a write lock on it is open now.
@@ -251,7 +256,11 @@ impl Object {
     /// made again at their next use (`crate::descriptor::stage`), whose
     /// lookup gives them its mirrored copy.
     pub(crate) fn leave(&self, why: Leave) {
-        if self.left.compare_exchange(0, why as u8, Relaxed, Relaxed).is_err() {
+        let changed = {
+            let _direct = self.direct_access.lock().unwrap_or_else(|e| e.into_inner());
+            self.left.compare_exchange(0, why as u8, Relaxed, Relaxed).is_ok()
+        };
+        if !changed {
             return;
         }
         add(LEFT + why as usize - 1, 1);
