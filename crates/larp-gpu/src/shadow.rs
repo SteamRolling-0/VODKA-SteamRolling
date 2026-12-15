@@ -2715,14 +2715,21 @@ impl Shadow {
         // maps, written in place at first use and closes ([`objdirect`]); else, or where it
         // cannot be made, as before.
         let host = host()?;
-        let direct = if crate::bufobj::direct_wanted()
-            && object.direct_upload_eligible()
-            && host.card_mapped_supported()
-            && crate::cardmem::may_place(size)
-        {
-            // GPU_UPLOAD is counted as card memory. Keep this opt-in path
-            // behind the same sampled budget reserve as mapped windows.
-            host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true).filter(|(_, map)| !map.is_null())
+        let direct = if crate::bufobj::direct_wanted() {
+            // Hold the same eligibility lock used by mapped writes until the
+            // optional GPU_UPLOAD allocation has either succeeded or fallen
+            // back. A first class-exit must not race a stale eligibility
+            // sample and leave an obsolete mapped allocation behind.
+            object.direct_upload_lock().and_then(|_eligibility| {
+                if host.card_mapped_supported() && crate::cardmem::may_place(size) {
+                    // GPU_UPLOAD is counted as card memory. Keep this opt-in
+                    // path behind the same sampled budget reserve as mapped windows.
+                    host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
+                        .filter(|(_, map)| !map.is_null())
+                } else {
+                    None
+                }
+            })
         } else {
             None
         };
