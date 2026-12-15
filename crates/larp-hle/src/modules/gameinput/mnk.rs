@@ -3817,8 +3817,7 @@ mod tests {
             ("Classic", parse(DEFAULT_BINDINGS_INI).unwrap(), classic, [0x10, 0x20, b'R', b'F']),
             ("Custom", rebound, custom, [b'J', b'H', b'K', 0x20]),
         ] {
-            let layout = on_foot_layout(&b, detected);
-            let caps = foot_caps(layout);
+            let (layout, caps) = on_foot_layout(&b, detected);
             let bound = bound_keys_of(&b);
             let displayed = [6, 7, 5, 4].map(|button| {
                 let source = caps.foot_label(button).unwrap_or(button);
