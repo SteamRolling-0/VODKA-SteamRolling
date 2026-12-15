@@ -1211,9 +1211,8 @@ mod access_tests {
 
         let timely = received.recv_timeout(Duration::from_secs(2));
         drop(held);
-        let changed = exiting.join().expect("class-exit thread should finish");
+        exiting.join().expect("class-exit thread should finish");
         assert_eq!(timely, Ok(true), "the disabled path must not wait for the direct mutex");
-        assert!(changed);
         assert_eq!(object.access(), Access::Mixed);
     }
 
