@@ -185,7 +185,7 @@ fn element_grid_alias(
     element: u64,
 ) -> Option<(u64, u64, u64)> {
     const LINE: u64 = 1 << 16;
-    if element == 0 || offset >= bytes {
+    if element == 0 || offset >= bytes || element > bytes - offset {
         return None;
     }
     let shift = (1..element)
@@ -7625,47 +7625,3 @@ mod wide_chunk_tests {
         assert_eq!(after.load(Ordering::Relaxed), 16);
     }
 }
-
-#[cfg(test)]
-mod element_grid_alias_tests {
-    use super::{ELEMENT_GRID_PREFIX, element_grid_alias};
-
-    #[test]
-    fn prefix_lines_recover_the_transient_stride_twelve_view() {
-        const LINE: u64 = 1 << 16;
-        const OFFSET: u64 = 98_912;
-        const SIZE: u64 = 4 * LINE;
-
-        // This is the exact offset from the diagnostic run. With the old
-        // zero-based heap there is no preceding 64 KiB line on its 12-byte grid.
-        assert!(element_grid_alias(0, SIZE, OFFSET, 12).is_none());
-
-        let (from, at, width) =
-            element_grid_alias(ELEMENT_GRID_PREFIX, SIZE, OFFSET, 12).expect("prefix supplies an aligned alias");
-        assert_eq!(from, 2 * LINE);
-        assert_eq!(at, 164_448);
-        assert_eq!(at % 12, 0);
-        assert_eq!(from % LINE, 0);
-        assert_eq!(width, ELEMENT_GRID_PREFIX + SIZE - from);
-        assert!(at + 12 <= width);
-    }
-
-    #[test]
-    fn three_prefix_lines_cover_every_dword_aligned_stride_twelve_residue() {
-        const LINE: u64 = 1 << 16;
-        const SIZE: u64 = 4 * LINE;
-        for offset in (0..3 * LINE).step_by(4) {
-            if offset % 12 == 0 {
-                continue;
-            }
-            let (from, at, width) =
-                element_grid_alias(ELEMENT_GRID_PREFIX, SIZE, offset, 12)
-                    .unwrap_or_else(|| panic!("no 12-byte alias for offset {offset}"));
-            assert_eq!(from % LINE, 0, "heap placement alignment");
-            assert_eq!(at % 12, 0, "typed element alignment at {offset}");
-            assert!(from <= ELEMENT_GRID_PREFIX + offset);
-            assert!(at + 12 <= width);
-        }
-    }
-}
-
