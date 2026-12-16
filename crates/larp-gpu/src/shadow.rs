@@ -70,6 +70,9 @@ pub(crate) mod cold_skip;
 
 use crate::watch::PAGE;
 
+/// Reserved 64 KiB prefix lines for the primary heap-backed copy.
+const ELEMENT_GRID_PREFIX: u64 = 3 * (1 << 16);
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
