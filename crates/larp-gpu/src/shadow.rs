@@ -2705,15 +2705,27 @@ impl Shadow {
     /// within one submission: the host is taken to read a buffer's bytes
     /// where they lie.
     ///
-    /// The three-line prefix before a fed heap or loose-window buffer
-    /// gives every dword-aligned 12-byte view a preceding 64 KiB line on its
-    /// element grid. Other copies without a heap have no alias resource to
-    /// place and their off-element views remain unsupported. Unordered views
-    /// off an element are not made here (`crate::descriptor::host` `buffer_uav`).
+    /// Keep the established forward-alias rule: a typed view may use a
+    /// 64 KiB-shifted resource only when that alias begins after the primary
+    /// buffer. Do not expose newly enabled prefix aliases until their
+    /// overlapping-resource synchronization is handled at every use site.
     pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
         let lines = self.lines.as_ref()?;
+        if element == 0 {
+            return None;
+        }
         let offset = address.checked_sub(self.start)?;
-        let (from, at, bytes) = element_grid_alias(lines.base, lines.bytes, offset, element)?;
+        let line = 1u64 << 16;
+        let k = (1..element).find(|&k| {
+            k * line <= offset && (offset - k * line).is_multiple_of(element)
+        })?;
+        let shift = k.checked_mul(line)?;
+        if shift >= lines.bytes {
+            return None;
+        }
+        let from = lines.base.checked_add(shift)?;
+        let at = offset - shift;
+        let bytes = lines.bytes - shift;
         let mut made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(buffer) = made.iter().find(|m| m.0 == from) {
             return Some((buffer.1.clone(), at, bytes));
