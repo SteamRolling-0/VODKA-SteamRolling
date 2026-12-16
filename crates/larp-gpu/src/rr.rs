@@ -16,7 +16,8 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::HostList;
 
-pub const BUILT_IN: &str = "pass:29/28/28/28/34/28,albedo:0,specular:2f0sq,normals:1oct24,roughness:1gloss";
+// Slot 4 is the deferred G-buffer pixel shader's float2 SV_Target4 motion vector (DXGI_FORMAT_R16G16_FLOAT).
+pub const BUILT_IN: &str = "pass:29/28/28/28/34/28,albedo:0,specular:2f0sq,normals:1oct24,roughness:1gloss,specmv:4";
 
 const FFX_HDR: u32 = 1 << 0;
 const GIVE_UP_AFTER: u64 = 30;
@@ -661,6 +662,7 @@ mod tests {
         let map = Map::parse(BUILT_IN).unwrap();
         assert_eq!(map.pass, vec![29, 28, 28, 28, 34, 28]);
         assert_eq!((map.albedo, map.specular, map.normals), (0, 2, 1));
+        assert_eq!(map.specular_motion, Some(4));
         assert_eq!((map.normals_kind, map.specular_kind, map.roughness), (Normals::Oct24, Specular::F0Squared, Roughness::Gloss(1)));
         assert!(map.converts());
         assert_eq!(map.roughness_slot(), 1);
