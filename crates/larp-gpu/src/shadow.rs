@@ -172,12 +172,9 @@ pub(crate) struct Shadow {
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
-/// Prefix space gives stride-12 typed views a preceding 64 KiB-aligned
-/// alias line. The primary buffer itself starts at `base` within this heap.
-const ELEMENT_GRID_PREFIX: u64 = 3 * (1 << 16);
-
-/// A 64 KiB-aligned alias resource containing `base + offset` on an
-/// `element`-byte boundary. Returns its heap offset, view offset and width.
+/// A forward 64 KiB alias for a typed view on the copy's element grid.
+/// Prefix aliases are deliberately excluded until every overlapping-resource
+/// use has explicit synchronization.
 fn element_grid_alias(
     base: u64,
     bytes: u64,
@@ -185,35 +182,20 @@ fn element_grid_alias(
     element: u64,
 ) -> Option<(u64, u64, u64)> {
     const LINE: u64 = 1 << 16;
-    if element == 0 || offset >= bytes || element > bytes - offset {
+    if element == 0 || offset >= bytes {
         return None;
     }
-    let at_in_heap = base.checked_add(offset)?;
-    let end_in_heap = base.checked_add(bytes)?;
-    if at_in_heap >= end_in_heap {
+    let shift = (1..element)
+        .find(|&k| {
+            let shift = k * LINE;
+            shift <= offset && (offset - shift).is_multiple_of(element)
+        })?
+        .checked_mul(LINE)?;
+    if shift >= bytes {
         return None;
     }
-
-    // 65,536 mod element repeats after this many lines. Search the nearest
-    // preceding lines; three prefix lines cover every residue of 12-byte views.
-    let mut a = LINE % element;
-    let mut b = element;
-    while b != 0 {
-        let remainder = a % b;
-        a = b;
-        b = remainder;
-    }
-    let period = element / a.max(1);
-    let last_line = at_in_heap / LINE;
-    let attempts = period.min(last_line.saturating_add(1));
-    for back in 0..attempts {
-        let line_index = last_line.checked_sub(back)?;
-        let from = line_index.checked_mul(LINE)?;
-        if (at_in_heap - from).is_multiple_of(element) {
-            return Some((from, at_in_heap - from, end_in_heap - from));
-        }
-    }
-    None
+    let from = base.checked_add(shift)?;
+    Some((from, offset - shift, bytes - shift))
 }
 
 /// The host heap a copy's buffer is placed over, whole, and the buffers
@@ -2705,27 +2687,12 @@ impl Shadow {
     /// within one submission: the host is taken to read a buffer's bytes
     /// where they lie.
     ///
-    /// Keep the established forward-alias rule: a typed view may use a
-    /// 64 KiB-shifted resource only when that alias begins after the primary
-    /// buffer. Do not expose newly enabled prefix aliases until their
-    /// overlapping-resource synchronization is handled at every use site.
+    /// Only forward aliases are exposed. Prefix aliases are kept unavailable
+    /// until their overlapping-resource synchronization is handled at every use site.
     pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
         let lines = self.lines.as_ref()?;
-        if element == 0 {
-            return None;
-        }
         let offset = address.checked_sub(self.start)?;
-        let line = 1u64 << 16;
-        let k = (1..element).find(|&k| {
-            k * line <= offset && (offset - k * line).is_multiple_of(element)
-        })?;
-        let shift = k.checked_mul(line)?;
-        if shift >= lines.bytes {
-            return None;
-        }
-        let from = lines.base.checked_add(shift)?;
-        let at = offset - shift;
-        let bytes = lines.bytes - shift;
+        let (from, at, bytes) = element_grid_alias(lines.base, lines.bytes, offset, element)?;
         let mut made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(buffer) = made.iter().find(|m| m.0 == from) {
             return Some((buffer.1.clone(), at, bytes));
@@ -7055,21 +7022,24 @@ mod taken_memory_tests {
     }
 
     #[test]
-    fn element_12_alias_lines_cover_every_window_offset() {
+    fn element_12_aliases_remain_forward_only_and_reject_the_tail() {
         const LINE: u64 = 1 << 16;
         const SIZE: u64 = 4 << 20;
         assert_eq!(LINE % 12, 4);
         for offset in (0..=SIZE - 12).step_by(4) {
-            if offset % 12 == 0 {
-                continue;
+            let expected = (1..12u64)
+                .map(|k| k * LINE)
+                .find(|shift| *shift <= offset && (offset - *shift) % 12 == 0 && *shift < SIZE);
+            match (expected, super::element_grid_alias(super::ELEMENT_GRID_PREFIX, SIZE, offset, 12)) {
+                (Some(shift), Some((from, at, width))) => {
+                    assert_eq!(from, super::ELEMENT_GRID_PREFIX + shift);
+                    assert_eq!(at, offset - shift);
+                    assert_eq!(at % 12, 0);
+                    assert!(at + 12 <= width);
+                }
+                (None, None) => {}
+                (expected, actual) => panic!("offset {offset:#x}: expected {expected:?}, got {actual:?}"),
             }
-            let (from, at, width) =
-                super::element_grid_alias(super::ELEMENT_GRID_PREFIX, SIZE, offset, 12)
-                    .unwrap_or_else(|| panic!("offset {offset:#x} has no 64 KiB alias line"));
-            assert_eq!(from % LINE, 0, "heap offset for {offset:#x}");
-            assert_eq!(at % 12, 0, "typed view offset for {offset:#x}");
-            assert!(from <= super::ELEMENT_GRID_PREFIX + offset);
-            assert!(at + 12 <= width);
         }
         assert!(super::element_grid_alias(super::ELEMENT_GRID_PREFIX, SIZE, SIZE - 8, 12).is_none());
         assert!(super::element_grid_alias(super::ELEMENT_GRID_PREFIX, SIZE, SIZE - 4, 12).is_none());
